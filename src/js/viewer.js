@@ -27,6 +27,7 @@ let current = null;    // { item, siblings, kind, cleanups, dirty, extraSub, key
 let pushed = false;    // true when we pushed the history entry ourselves
 let session = 0;       // bumps on every mount/teardown to drop stale async work
 let savedThemeColor = null;
+let pendingBackPop = 0; // timestamp guard against stale popstate after closeViewer()
 
 // ==========================================================================
 // Public API
@@ -79,17 +80,16 @@ export function closeViewer() {
     });
     return;
   }
-  if (pushed && history.state && history.state.fhViewer) {
-    pushed = false;
-    const s = session;
-    history.back(); // popstate → teardown()
-    // Fallback only if popstate did not run (should be rare)
-    setTimeout(() => {
-      if (current && session === s && !parseHash()) teardown();
-    }, 120);
-  } else {
+  const shouldPop = pushed && history.state && history.state.fhViewer;
+  pushed = false;
+  // Always tear down DOM & release `.app-shell.inert` synchronously in 0ms so
+  // an invisible viewer overlay can NEVER freeze the app on iOS Safari!
+  teardown();
+  if (shouldPop) {
+    pendingBackPop = Date.now() + 400;
+    history.back();
+  } else if (parseHash()) {
     Hist.replace({ fhRoute: true }, baseUrl());
-    teardown();
   }
 }
 
@@ -135,6 +135,15 @@ function baseUrl() {
 function handlePopState(event) {
   const id = parseHash();
   if (!id) {
+    // Ignore stale empty popstate emitted by our own closeViewer() -> history.back()
+    if (Date.now() < pendingBackPop) {
+      pendingBackPop = 0;
+      if (current) {
+        Hist.push({ fhViewer: true }, viewHash(current.item.id));
+        pushed = true;
+      }
+      return;
+    }
     if (!current) return;
     if (current.dirty) {
       // Back gesture with unsaved edits: stay on the page and ask first
@@ -217,6 +226,7 @@ function teardown() {
   if (shell) shell.inert = false;
   document.removeEventListener('keydown', onKeyDown);
   setThemeColor(null);
+  Thumbnails.setThumbQueuePaused(false);
   // Remove immediately — delayed exit animation was making the *next* open wait
   if (el) el.remove();
   // Clear any orphaned viewer pages (race between close + open)
@@ -291,6 +301,9 @@ async function mount(item, { siblings, edit }) {
   `;
   bindBar();
 
+  // Give IndexedDB / decoder exclusive priority while opening the file
+  Thumbnails.setThumbQueuePaused(true);
+
   let blob = null;
   let readErr = null;
   try {
@@ -300,6 +313,7 @@ async function mount(item, { siblings, edit }) {
   }
   if (my !== session) return;
   if (!blob) {
+    Thumbnails.setThumbQueuePaused(false);
     renderReadError(readErr);
     return;
   }
@@ -307,12 +321,24 @@ async function mount(item, { siblings, edit }) {
   const body = root.querySelector('#vw-body');
   try {
     if (kind === 'image') renderImage(body, blob, my);
-    else if (kind === 'video' || kind === 'audio') renderTimeMedia(body, blob, kind, my);
-    else if (kind === 'pdf') renderPdf(body, blob, my);
-    else if (kind === 'text') await renderText(body, blob, my, edit);
-    else if (kind === 'zip') await renderZip(body, blob, my);
-    else renderOther(body);
+    else if (kind === 'video' || kind === 'audio') {
+      Thumbnails.setThumbQueuePaused(false);
+      renderTimeMedia(body, blob, kind, my);
+    } else if (kind === 'pdf') {
+      Thumbnails.setThumbQueuePaused(false);
+      renderPdf(body, blob, my);
+    } else if (kind === 'text') {
+      Thumbnails.setThumbQueuePaused(false);
+      await renderText(body, blob, my, edit);
+    } else if (kind === 'zip') {
+      Thumbnails.setThumbQueuePaused(false);
+      await renderZip(body, blob, my);
+    } else {
+      Thumbnails.setThumbQueuePaused(false);
+      renderOther(body);
+    }
   } catch (err) {
+    Thumbnails.setThumbQueuePaused(false);
     if (my === session) renderReadError(err);
   }
 }
@@ -430,14 +456,16 @@ function renderImage(body, initialBlob, my) {
   if (!imageIds.includes(startItem.id)) imageIds.unshift(startItem.id);
   let idx = imageIds.indexOf(startItem.id);
 
-  // Per-session LRU object-URL cache (keeps neighbors pre-decoded for 0ms swipes)
+  // Per-session LRU object-URL cache (only keeps [idx-1, idx, idx+1] to protect iPhone RAM)
   const urlCache = new Map();
   const loadingPromises = new Map();
+  let neighborTimer = null;
 
   const initialUrl = URL.createObjectURL(initialBlob);
   urlCache.set(startItem.id, initialUrl);
 
   current.cleanups.push(() => {
+    clearTimeout(neighborTimer);
     urlCache.forEach((u) => URL.revokeObjectURL(u));
     urlCache.clear();
     loadingPromises.clear();
@@ -445,7 +473,7 @@ function renderImage(body, initialBlob, my) {
 
   function evictFarUrls() {
     const keep = new Set();
-    for (let d = -2; d <= 2; d++) {
+    for (let d = -1; d <= 1; d++) {
       const id = imageIds[idx + d];
       if (id) keep.add(id);
     }
@@ -509,7 +537,48 @@ function renderImage(body, initialBlob, my) {
     nextSlide.style.transform = `translate3d(${stride}px, 0, 0)`;
   }
 
-  function populateSlide(slideEl, imageId) {
+  function loadFullIntoSlide(slideEl, imageId, onLoaded = null) {
+    const box = slideEl.querySelector('.img-zoom-box');
+    const imgEl = box?.querySelector('.img-full');
+    if (!imgEl || slideEl.dataset.imageId !== imageId || imgEl.dataset.fullBound === '1') {
+      if (imgEl?.classList.contains('loaded') && onLoaded) onLoaded();
+      return;
+    }
+    imgEl.dataset.fullBound = '1';
+
+    const attachSrc = (url) => {
+      if (my !== session || slideEl.dataset.imageId !== imageId) return;
+      if (!url) {
+        if (slideEl === currSlide) renderPlaybackError(slideEl, 'image');
+        return;
+      }
+      let finished = false;
+      const markReady = () => {
+        if (finished || my !== session || slideEl.dataset.imageId !== imageId) return;
+        finished = true;
+        imgEl.classList.add('loaded');
+        box.querySelectorAll('.img-placeholder, .viewer-loading').forEach((el) => el.remove());
+        if (onLoaded) onLoaded();
+      };
+      // Always bind load listener BEFORE setting src — never rely solely on img.decode(),
+      // which can reject on iOS Safari under memory pressure and leave blurry thumbnails stuck!
+      imgEl.addEventListener('load', markReady, { once: true });
+      imgEl.addEventListener('error', () => {
+        if (my === session && slideEl === currSlide) renderPlaybackError(slideEl, 'image');
+      }, { once: true });
+      imgEl.decoding = slideEl === currSlide ? 'sync' : 'async';
+      imgEl.src = url;
+      if (imgEl.complete && imgEl.naturalWidth > 0) {
+        markReady();
+      }
+    };
+
+    const cached = urlCache.get(imageId);
+    if (cached) attachSrc(cached);
+    else fetchImageUrl(imageId).then(attachSrc);
+  }
+
+  function populateSlide(slideEl, imageId, { deferFull = false, onLoaded = null } = {}) {
     const box = slideEl.querySelector('.img-zoom-box');
     if (!imageId) {
       slideEl.dataset.imageId = '';
@@ -519,7 +588,8 @@ function renderImage(body, initialBlob, my) {
       return;
     }
     if (slideEl.dataset.imageId === imageId && box.querySelector('.img-full')) {
-      return; // Already populated & decoded — zero flicker!
+      if (!deferFull) loadFullIntoSlide(slideEl, imageId, onLoaded);
+      return;
     }
     slideEl.dataset.imageId = imageId;
     box.style.transition = 'none';
@@ -531,41 +601,12 @@ function renderImage(body, initialBlob, my) {
 
     box.innerHTML = `
       ${!cachedUrl && thumb?.url ? `<img class="img-placeholder" src="${thumb.url}" alt="" draggable="false" />` : ''}
-      ${!cachedUrl && !thumb?.url ? `<div class="viewer-loading"><span class="spinner"></span></div>` : ''}
+      ${!cachedUrl && !thumb?.url && !deferFull ? `<div class="viewer-loading"><span class="spinner"></span></div>` : ''}
       <img class="img-full ${cachedUrl ? 'loaded' : ''}" alt="${escapeHtml(it?.name || '')}" draggable="false" />
     `;
-    const imgEl = box.querySelector('.img-full');
 
-    const attachSrc = (url) => {
-      if (my !== session || slideEl.dataset.imageId !== imageId) return;
-      if (!url) {
-        if (slideEl === currSlide) renderPlaybackError(slideEl, 'image');
-        return;
-      }
-      const markReady = () => {
-        if (my !== session || slideEl.dataset.imageId !== imageId) return;
-        imgEl.classList.add('loaded');
-        box.querySelectorAll('.img-placeholder, .viewer-loading').forEach((el) => el.remove());
-      };
-      imgEl.addEventListener('error', () => {
-        if (my === session && slideEl === currSlide) renderPlaybackError(slideEl, 'image');
-      }, { once: true });
-      imgEl.src = url;
-      if (typeof imgEl.decode === 'function') {
-        imgEl.decode().then(markReady, () => {
-          if (imgEl.complete && imgEl.naturalWidth > 0) markReady();
-        });
-      } else if (imgEl.complete && imgEl.naturalWidth > 0) {
-        markReady();
-      } else {
-        imgEl.addEventListener('load', markReady, { once: true });
-      }
-    };
-
-    if (cachedUrl) {
-      attachSrc(cachedUrl);
-    } else {
-      fetchImageUrl(imageId).then(attachSrc);
+    if (!deferFull || cachedUrl) {
+      loadFullIntoSlide(slideEl, imageId, onLoaded);
     }
   }
 
@@ -582,19 +623,30 @@ function renderImage(body, initialBlob, my) {
     if (btnNext) btnNext.disabled = idx >= imageIds.length - 1;
   }
 
-  function preloadNeighbors() {
-    if (imageIds[idx + 1]) fetchImageUrl(imageIds[idx + 1]);
-    if (imageIds[idx - 1]) fetchImageUrl(imageIds[idx - 1]);
+  // Defer neighbor full-res loading until AFTER current photo finishes painting
+  // so opening & swiping never stall IndexedDB or exhaust iPhone GPU memory!
+  function scheduleNeighbors() {
+    clearTimeout(neighborTimer);
     evictFarUrls();
+    neighborTimer = setTimeout(() => {
+      if (my !== session) return;
+      const nextId = imageIds[idx + 1];
+      const prevId = imageIds[idx - 1];
+      if (nextId) loadFullIntoSlide(nextSlide, nextId);
+      if (prevId) loadFullIntoSlide(prevSlide, prevId);
+    }, 120);
   }
 
-  // Initial mount of all 3 slides
+  // Initial mount: render current photo at full crisp quality FIRST,
+  // place instant thumbnails in neighbor slots, then upgrade neighbors gently.
   positionSlides();
-  populateSlide(currSlide, imageIds[idx]);
-  populateSlide(prevSlide, imageIds[idx - 1] || null);
-  populateSlide(nextSlide, imageIds[idx + 1] || null);
+  populateSlide(prevSlide, imageIds[idx - 1] || null, { deferFull: true });
+  populateSlide(nextSlide, imageIds[idx + 1] || null, { deferFull: true });
+  populateSlide(currSlide, imageIds[idx], {
+    deferFull: false,
+    onLoaded: () => scheduleNeighbors(),
+  });
   updateNavChrome();
-  preloadNeighbors();
 
   // ---- Interactive 60/120fps Touch & Spring Carousel Engine ----
   const pts = new Map();
@@ -700,7 +752,7 @@ function renderImage(body, initialBlob, my) {
       currSlide.dataset.role = 'curr';
       nextSlide.dataset.role = 'next';
       positionSlides();
-      populateSlide(nextSlide, imageIds[idx + 1] || null);
+      populateSlide(nextSlide, imageIds[idx + 1] || null, { deferFull: true });
     } else if (step === -1 && idx > 0) {
       idx -= 1;
       const recycled = nextSlide;
@@ -711,42 +763,38 @@ function renderImage(body, initialBlob, my) {
       currSlide.dataset.role = 'curr';
       nextSlide.dataset.role = 'next';
       positionSlides();
-      populateSlide(prevSlide, imageIds[idx - 1] || null);
+      populateSlide(prevSlide, imageIds[idx - 1] || null, { deferFull: true });
     }
 
     s = 1;
     tx = 0;
     ty = 0;
     updateNavChrome();
-    preloadNeighbors();
+    // Ensure the newly centered slide is guaranteed full-res, then preload neighbors
+    loadFullIntoSlide(currSlide, imageIds[idx], () => scheduleNeighbors());
   }
 
   function animateToStep(step, velocityPxPerMs = 0) {
     if (pendingCommit) finalizeShift(pendingCommit.step);
     const targetIdx = idx + step;
     if (targetIdx < 0 || targetIdx >= imageIds.length) {
-      // Spring snap-back with slight overshoot feel
-      setTrackX(0, 320);
+      setTrackX(0, 260);
       return false;
     }
     const stride = getStride();
     const targetX = -step * stride;
     const remaining = Math.max(24, Math.abs(targetX - dragX));
-    // Velocity-driven duration (iOS Photos-like): fast flicks settle quicker
-    const speed = Math.max(0.55, Math.abs(velocityPxPerMs));
-    const dur = Math.round(Math.max(160, Math.min(340, remaining / speed + 40)));
+    const speed = Math.max(0.75, Math.abs(velocityPxPerMs));
+    const dur = Math.round(Math.max(150, Math.min(280, remaining / speed + 25)));
 
     const onEnd = (ev) => {
       if (ev.target !== track || ev.propertyName !== 'transform') return;
       finalizeShift(step);
     };
-    const timer = setTimeout(() => finalizeShift(step), dur + 60);
+    const timer = setTimeout(() => finalizeShift(step), dur + 50);
     pendingCommit = { step, timer, onEnd };
     track.addEventListener('transitionend', onEnd);
-    // Double-rAF so the browser commits the current drag frame before animating
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => setTrackX(targetX, dur));
-    });
+    requestAnimationFrame(() => setTrackX(targetX, dur));
     return true;
   }
 

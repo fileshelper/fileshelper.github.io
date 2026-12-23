@@ -2577,14 +2577,12 @@ html.viewer-open body {
   position: absolute;
   inset: 0;
   overflow: hidden;
-  will-change: transform;
 }
 
 .img-zoom-box {
   position: absolute;
   inset: 0;
   transform-origin: center center;
-  will-change: transform;
 }
 
 .img-stage img {
@@ -3908,72 +3906,13 @@ html.app-locked body {
   opacity: 0.95;
 }
 
-/* Staggered entrance for file cards / rows */
-@keyframes fhItemIn {
-  from {
-    opacity: 0;
-    transform: translateY(10px) scale(0.97);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-.file-card,
-.file-row,
-.yt-card,
-.photo-tile {
-  animation: fhItemIn 320ms var(--ease-spring) both;
-}
-
-.file-grid > .file-card:nth-child(1),
-.file-list > .file-row:nth-child(1) { animation-delay: 0ms; }
-.file-grid > .file-card:nth-child(2),
-.file-list > .file-row:nth-child(2) { animation-delay: 28ms; }
-.file-grid > .file-card:nth-child(3),
-.file-list > .file-row:nth-child(3) { animation-delay: 56ms; }
-.file-grid > .file-card:nth-child(4),
-.file-list > .file-row:nth-child(4) { animation-delay: 84ms; }
-.file-grid > .file-card:nth-child(5),
-.file-list > .file-row:nth-child(5) { animation-delay: 112ms; }
-.file-grid > .file-card:nth-child(6),
-.file-list > .file-row:nth-child(6) { animation-delay: 140ms; }
-.file-grid > .file-card:nth-child(7),
-.file-list > .file-row:nth-child(7) { animation-delay: 168ms; }
-.file-grid > .file-card:nth-child(8),
-.file-list > .file-row:nth-child(8) { animation-delay: 196ms; }
-.file-grid > .file-card:nth-child(n+9),
-.file-list > .file-row:nth-child(n+9) { animation-delay: 220ms; }
-
-/* Prefer reduced motion */
-@media (prefers-reduced-motion: reduce) {
-  .file-card,
-  .file-row,
-  .yt-card,
-  .photo-tile {
-    animation: none !important;
-  }
-}
-
-/* Skeleton shimmer for thumbnails still loading */
+/* Static lightweight placeholder (no infinite CPU-repaint shimmer on iPhone!) */
 .thumb-skeleton {
   position: absolute;
   inset: 0;
-  background: linear-gradient(
-    90deg,
-    var(--skeleton-base) 0%,
-    var(--skeleton-shine) 45%,
-    var(--skeleton-base) 90%
-  );
-  background-size: 200% 100%;
-  animation: fhShimmer 1.2s ease-in-out infinite;
+  background: var(--skeleton-base);
   border-radius: inherit;
-}
-
-@keyframes fhShimmer {
-  0% { background-position: 100% 0; }
-  100% { background-position: -100% 0; }
+  pointer-events: none;
 }
 
 /* Smoother selection highlight */
@@ -4152,17 +4091,9 @@ html {
   }
 }
 
-/* Image full-res fade-in a bit softer */
+/* Image full-res fade-in */
 .img-stage .img-full {
-  transition: opacity 160ms ease;
-}
-
-/* Keep GPU layers warm during interactive drag */
-.img-track,
-.img-slide,
-.img-zoom-box {
-  backface-visibility: hidden;
-  -webkit-backface-visibility: hidden;
+  transition: opacity 110ms ease;
 }
 
 /* Smoother sheet open (open/close already uses classes) */

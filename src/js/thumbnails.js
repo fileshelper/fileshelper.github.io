@@ -79,11 +79,22 @@ export function formatDuration(seconds) {
 // Concurrency-limited job queues (iOS has few hardware video decoders)
 // --------------------------------------------------------------------------
 
+let queuePaused = false;
+const queuePumpers = [];
+
+export function setThumbQueuePaused(paused) {
+  queuePaused = Boolean(paused);
+  if (!queuePaused) {
+    for (const pump of queuePumpers) pump();
+  }
+}
+
 function createQueue(limit) {
   const queue = [];
   let active = 0;
   const pump = () => {
-    while (active < limit && queue.length > 0) {
+    if (queuePaused) return;
+    while (!queuePaused && active < limit && queue.length > 0) {
       const job = queue.shift();
       active++;
       Promise.resolve()
@@ -95,6 +106,7 @@ function createQueue(limit) {
         });
     }
   };
+  queuePumpers.push(pump);
   return (fn) => new Promise((resolve, reject) => {
     queue.push({ fn, resolve, reject });
     pump();

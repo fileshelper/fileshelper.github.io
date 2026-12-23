@@ -221,7 +221,7 @@ function getThumbObserver() {
       observedSlots.delete(entry.target);
       requestThumb(entry.target.dataset.thumbId);
     }
-  }, { rootMargin: '600px 0px' });
+  }, { rootMargin: '240px 0px' });
   return thumbObserver;
 }
 
@@ -383,15 +383,6 @@ function navigateTo(tab, folderId = state.currentFolderId, { replace = false } =
 
   render();
   window.scrollTo({ top: 0, behavior: 'instant' });
-  // Subtle content enter when changing folder or tab (feels like a native push)
-  if (folderChanged || tabChanged) {
-    const main = document.getElementById('main-content');
-    if (main) {
-      main.classList.remove('content-enter');
-      void main.offsetWidth;
-      main.classList.add('content-enter');
-    }
-  }
 }
 
 /** Rewrite the current entry to match state (after flows that change it directly). */
@@ -412,12 +403,6 @@ function handleRoutePop(event) {
   render();
   const y = Number(event.state?.scrollY) || 0;
   window.scrollTo({ top: y, behavior: 'instant' });
-  const main = document.getElementById('main-content');
-  if (main) {
-    main.classList.remove('content-enter');
-    void main.offsetWidth;
-    main.classList.add('content-enter');
-  }
 }
 
 function applyInitialRoute() {
