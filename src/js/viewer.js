@@ -79,17 +79,14 @@ export function closeViewer() {
     });
     return;
   }
-  // Kick off exit animation; teardown (via popstate or direct) finishes removal
-  if (root && !root.classList.contains('viewer-out')) {
-    root.classList.add('viewer-out');
-  }
   if (pushed && history.state && history.state.fhViewer) {
     pushed = false;
     const s = session;
     history.back(); // popstate → teardown()
+    // Fallback only if popstate did not run (should be rare)
     setTimeout(() => {
       if (current && session === s && !parseHash()) teardown();
-    }, 400);
+    }, 120);
   } else {
     Hist.replace({ fhRoute: true }, baseUrl());
     teardown();
@@ -180,7 +177,15 @@ function confirmDiscard() {
 // ==========================================================================
 
 function ensureRoot() {
-  if (root) return root;
+  // If a previous page is still fading out, remove it immediately so the next
+  // open is not blocked behind an exit animation.
+  if (!root) {
+    document.querySelectorAll('.viewer-page').forEach((el) => el.remove());
+  }
+  if (root) {
+    root.classList.remove('viewer-out');
+    return root;
+  }
   root = document.createElement('div');
   root.id = 'viewer-root';
   root.setAttribute('role', 'dialog');
@@ -212,25 +217,10 @@ function teardown() {
   if (shell) shell.inert = false;
   document.removeEventListener('keydown', onKeyDown);
   setThemeColor(null);
-
-  if (!el) return;
-  // Finish exit animation if it was started; otherwise remove immediately
-  if (el.classList.contains('viewer-out')) {
-    const done = () => {
-      el.removeEventListener('animationend', done);
-      el.remove();
-    };
-    el.addEventListener('animationend', done);
-    // Safety net if animationend is skipped (reduced motion / background tab)
-    setTimeout(() => {
-      if (el.parentNode) el.remove();
-    }, 320);
-  } else {
-    el.classList.add('viewer-out');
-    setTimeout(() => {
-      if (el.parentNode) el.remove();
-    }, 240);
-  }
+  // Remove immediately — delayed exit animation was making the *next* open wait
+  if (el) el.remove();
+  // Clear any orphaned viewer pages (race between close + open)
+  document.querySelectorAll('.viewer-page').forEach((node) => node.remove());
 }
 
 function trackUrl(url) {
@@ -290,11 +280,9 @@ async function mount(item, { siblings, edit }) {
   const kind = resolveKind(item);
   current = { item, siblings: siblings || [], kind, cleanups: [], dirty: false, extraSub: '', keyNav: null };
 
-  // Restart enter animation cleanly (important when switching files while open)
+  // Instant paint — no forced reflow / opacity-0 enter delay (that made open feel slow)
   root.className = `viewer-page kind-${kind}`;
-  // Force reflow so animation can replay
-  void root.offsetWidth;
-  root.classList.add('viewer-in');
+  root.classList.remove('viewer-out', 'viewer-in');
   root.scrollTop = 0;
   setThemeColor(kind === 'image' ? '#000000' : null);
   root.innerHTML = `
