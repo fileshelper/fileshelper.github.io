@@ -19,6 +19,7 @@ import * as Importer from './importer.js';
 import * as Lock from './lock.js';
 import * as Hist from './nav-history.js';
 import { initEdgeSwipe } from './gestures.js';
+import { mountVirtualList, destroyAllVirtualLists, VIRTUAL_THRESHOLD } from './virtual-list.js';
 import { registerSW } from 'virtual:pwa-register';
 
 const L = (vi, en) => (getLang() === 'vi' ? vi : en);
@@ -521,10 +522,15 @@ function setViewFor(mode, items, key) {
 }
 
 function enterSelectMode(preselectId = null) {
+  const savedY = window.scrollY;
   state.selectMode = true;
   state.selectedIds.clear();
   if (preselectId) state.selectedIds.add(preselectId);
   render();
+  if (savedY > 0) {
+    window.scrollTo({ top: savedY, behavior: 'instant' });
+    window.dispatchEvent(new Event('scroll'));
+  }
 }
 
 function openOptionsMenu(items, key, { allowSelect = true, allowSort = true, allowTags = true } = {}) {
@@ -587,6 +593,7 @@ function openOptionsMenu(items, key, { allowSelect = true, allowSort = true, all
 // ==========================================================================
 
 function render() {
+  destroyAllVirtualLists();
   renderTopNav();
   renderMain();
   renderSelectionBar();
@@ -723,11 +730,6 @@ function getFolderTrail() {
   return trail;
 }
 
-function renderRegion(items, key) {
-  if (items.length === 0) return renderEmptyState();
-  return renderItemsCollection(items, key) + renderListFooter(items);
-}
-
 function renderFilesTab(container) {
   const items = getVisibleFilesForBrowse();
   const viewKey = currentViewKey();
@@ -790,10 +792,12 @@ function renderFilesTab(container) {
       </div>
     ` : ''}
 
-    <div id="files-region">
-      ${renderRegion(items, viewKey)}
-    </div>
+    <div id="files-region"></div>
   `;
+
+  const region = container.querySelector('#files-region');
+  bindItemEvents(region);
+  mountItemsCollection(region, items, viewKey, { footer: true });
 
   // Live search without losing focus
   const searchInput = container.querySelector('#fh-search-input');
@@ -801,12 +805,10 @@ function renderFilesTab(container) {
   searchInput?.addEventListener('input', (e) => {
     state.searchQuery = e.target.value;
     if (clearBtn) clearBtn.style.display = state.searchQuery ? '' : 'none';
-    const region = document.getElementById('files-region');
+    const r = document.getElementById('files-region');
     const updated = getVisibleFilesForBrowse();
-    if (region) {
-      region.innerHTML = renderRegion(updated, currentViewKey());
-      bindItemEvents(region);
-      hydrateThumbnails(region);
+    if (r) {
+      mountItemsCollection(r, updated, currentViewKey(), { footer: true });
     }
   });
   clearBtn?.addEventListener('click', () => {
@@ -841,10 +843,6 @@ function renderFilesTab(container) {
     state.tagFilter = null;
     render();
   });
-
-  const region = container.querySelector('#files-region');
-  bindItemEvents(region);
-  hydrateThumbnails(region);
 }
 
 function renderEmptyState() {
@@ -875,100 +873,203 @@ function renderListFooter(items) {
   `;
 }
 
-function renderItemsCollection(items, key = null) {
-  const mode = resolveView(items, key);
-  if (mode === 'media') return renderMediaLayout(items);
-  if (mode === 'grid3' || mode === 'grid2') return renderGrid(items, mode === 'grid2');
-  return renderList(items);
-}
-
-function renderGrid(items, isGrid2) {
+function renderGridItem(item, isGrid2) {
   const kind = isGrid2 ? 'grid2' : 'grid';
+  const cat = getFileCategory(item);
+  const selected = state.selectedIds.has(item.id);
+  const thumb = Thumbnails.getCachedThumbSync(item);
+  const subText = item.type === 'folder'
+    ? t('itemsCount', countFolderChildren(item.id))
+    : formatBytes(item.size);
   return `
-    <div class="file-grid ${isGrid2 ? 'grid-2' : ''}">
-      ${items.map((item) => {
-        const cat = getFileCategory(item);
-        const selected = state.selectedIds.has(item.id);
-        const thumb = Thumbnails.getCachedThumbSync(item);
-        const subText = item.type === 'folder'
-          ? t('itemsCount', countFolderChildren(item.id))
-          : formatBytes(item.size);
-        return `
-          <div class="file-card ${selected ? 'selected' : ''}" data-item-id="${item.id}">
-            <div class="file-card-preview ${cat}">
-              ${state.selectMode ? `
-                <div class="card-check-overlay">
-                  <span class="select-check ${selected ? 'checked' : ''}">${selected ? Icons.check(12) : ''}</span>
-                </div>
-              ` : `
-                <button type="button" class="card-more-overlay" data-more-id="${item.id}" aria-label="Actions">
-                  ${Icons.more(14)}
-                </button>
-              `}
-              <div class="thumb-slot" ${thumbSlotAttrs(item, kind, thumb)}>
-                ${!thumb && (cat === 'image' || cat === 'video' || cat === 'pdf') ? '<div class="thumb-skeleton" aria-hidden="true"></div>' : ''}
-                ${renderThumbInner(item, cat, thumb, kind)}
-              </div>
-            </div>
-            <div class="file-card-body">
-              <div class="file-card-name">${escapeHtml(item.name)}</div>
-              <div class="file-card-meta">
-                <span>${escapeHtml(subText)}</span>
-                <span class="tag-dots">
-                  ${item.starred ? `<span class="star-badge">${Icons.star(10, true)}</span>` : ''}
-                  ${renderTagDots(item.tags)}
-                </span>
-              </div>
-            </div>
+    <div class="file-card ${selected ? 'selected' : ''}" data-item-id="${item.id}">
+      <div class="file-card-preview ${cat}">
+        ${state.selectMode ? `
+          <div class="card-check-overlay">
+            <span class="select-check ${selected ? 'checked' : ''}">${selected ? Icons.check(12) : ''}</span>
           </div>
-        `;
-      }).join('')}
+        ` : `
+          <button type="button" class="card-more-overlay" data-more-id="${item.id}" aria-label="Actions">
+            ${Icons.more(14)}
+          </button>
+        `}
+        <div class="thumb-slot" ${thumbSlotAttrs(item, kind, thumb)}>
+          ${!thumb && (cat === 'image' || cat === 'video' || cat === 'pdf') ? '<div class="thumb-skeleton" aria-hidden="true"></div>' : ''}
+          ${renderThumbInner(item, cat, thumb, kind)}
+        </div>
+      </div>
+      <div class="file-card-body">
+        <div class="file-card-name">${escapeHtml(item.name)}</div>
+        <div class="file-card-meta">
+          <span>${escapeHtml(subText)}</span>
+          <span class="tag-dots">
+            ${item.starred ? `<span class="star-badge">${Icons.star(10, true)}</span>` : ''}
+            ${renderTagDots(item.tags)}
+          </span>
+        </div>
+      </div>
     </div>
   `;
 }
 
-function renderList(items) {
+function renderListItem(item) {
+  const cat = getFileCategory(item);
+  const selected = state.selectedIds.has(item.id);
+  const thumb = Thumbnails.getCachedThumbSync(item);
+  const sizeLabel = item.type === 'folder'
+    ? t('itemsCount', countFolderChildren(item.id))
+    : formatBytes(item.size);
+  let extraMeta = '';
+  if (cat === 'video' && thumb?.duration > 0) extraMeta = `• ${Thumbnails.formatDuration(thumb.duration)}`;
+  else if (cat === 'pdf' && thumb?.pageCount > 0) extraMeta = `• ${thumb.pageCount}p`;
   return `
-    <div class="ios-card file-list">
-      ${items.map((item) => {
-        const cat = getFileCategory(item);
-        const selected = state.selectedIds.has(item.id);
-        const thumb = Thumbnails.getCachedThumbSync(item);
-        const sizeLabel = item.type === 'folder'
-          ? t('itemsCount', countFolderChildren(item.id))
-          : formatBytes(item.size);
-        let extraMeta = '';
-        if (cat === 'video' && thumb?.duration > 0) extraMeta = `• ${Thumbnails.formatDuration(thumb.duration)}`;
-        else if (cat === 'pdf' && thumb?.pageCount > 0) extraMeta = `• ${thumb.pageCount}p`;
-        return `
-          <div class="file-row ${selected ? 'selected' : ''}" data-item-id="${item.id}">
-            ${state.selectMode ? `<span class="select-check ${selected ? 'checked' : ''}">${selected ? Icons.check(12) : ''}</span>` : ''}
-            <div class="file-thumb ${cat}" ${thumbSlotAttrs(item, 'list', thumb)}>
-              ${renderThumbInner(item, cat, thumb, 'list')}
-            </div>
-            <div class="file-info">
-              <div class="file-name-line">
-                <span class="file-name">${escapeHtml(item.name)}</span>
-                ${item.starred ? `<span class="star-badge">${Icons.star(12, true)}</span>` : ''}
-              </div>
-              <div class="file-sub">
-                <span>${escapeHtml(sizeLabel)}</span>
-                <span data-meta-extra="${item.id}">${escapeHtml(extraMeta)}</span>
-                <span>•</span>
-                <span>${escapeHtml(formatDate(item.updatedAt))}</span>
-                ${item.tags && item.tags.length ? `<span class="tag-dots">${renderTagDots(item.tags)}</span>` : ''}
-              </div>
-            </div>
-            ${!state.selectMode ? `
-              <button type="button" class="row-more-btn" data-more-id="${item.id}" aria-label="Actions">
-                ${Icons.more(17)}
-              </button>
-            ` : ''}
-          </div>
-        `;
-      }).join('')}
+    <div class="file-row ${selected ? 'selected' : ''}" data-item-id="${item.id}">
+      ${state.selectMode ? `<span class="select-check ${selected ? 'checked' : ''}">${selected ? Icons.check(12) : ''}</span>` : ''}
+      <div class="file-thumb ${cat}" ${thumbSlotAttrs(item, 'list', thumb)}>
+        ${renderThumbInner(item, cat, thumb, 'list')}
+      </div>
+      <div class="file-info">
+        <div class="file-name-line">
+          <span class="file-name">${escapeHtml(item.name)}</span>
+          ${item.starred ? `<span class="star-badge">${Icons.star(12, true)}</span>` : ''}
+        </div>
+        <div class="file-sub">
+          <span>${escapeHtml(sizeLabel)}</span>
+          <span data-meta-extra="${item.id}">${escapeHtml(extraMeta)}</span>
+          <span>•</span>
+          <span>${escapeHtml(formatDate(item.updatedAt))}</span>
+          ${item.tags && item.tags.length ? `<span class="tag-dots">${renderTagDots(item.tags)}</span>` : ''}
+        </div>
+      </div>
+      ${!state.selectMode ? `
+        <button type="button" class="row-more-btn" data-more-id="${item.id}" aria-label="Actions">
+          ${Icons.more(17)}
+        </button>
+      ` : ''}
     </div>
   `;
+}
+
+/**
+ * Mounts an item collection into `hostEl`, automatically engaging Windowed
+ * Virtual Scroll whenever a list/grid has >= VIRTUAL_THRESHOLD (60) items.
+ * Preserves the full ordered ID list on `hostEl._orderedItemIds` for Viewer.
+ */
+function mountItemsCollection(hostEl, items, key = null, { footer = true, emptyHtml = null } = {}) {
+  if (!hostEl) return;
+  destroyAllVirtualLists();
+
+  if (!items || items.length === 0) {
+    hostEl._orderedItemIds = [];
+    hostEl.innerHTML = emptyHtml ?? renderEmptyState();
+    return;
+  }
+
+  const mode = resolveView(items, key);
+  const footerHtml = footer ? renderListFooter(items) : '';
+
+  if (mode === 'media') {
+    const folders = [];
+    const videos = [];
+    const photos = [];
+    const others = [];
+    for (const it of items) {
+      const cat = getFileCategory(it);
+      if (it.type === 'folder') folders.push(it);
+      else if (cat === 'video') videos.push(it);
+      else if (cat === 'image') photos.push(it);
+      else others.push(it);
+    }
+    hostEl._orderedItemIds = [...folders, ...videos, ...photos, ...others].map((i) => i.id);
+
+    const sectionCount = [folders, videos, photos, others].filter((s) => s.length > 0).length;
+    const head = (label, n) => (sectionCount > 1 ? `
+      <div class="media-section-head">
+        <span>${escapeHtml(label)}</span>
+        <span class="media-section-count">${n}</span>
+      </div>
+    ` : '');
+
+    hostEl.innerHTML = `
+      <div class="media-layout">
+        ${folders.length ? `
+          <section class="media-section">
+            ${head(L('Thư mục', 'Folders'), folders.length)}
+            <div class="folder-rail">${folders.map(renderFolderChip).join('')}</div>
+          </section>
+        ` : ''}
+        ${videos.length ? `
+          <section class="media-section">
+            ${head('Video', videos.length)}
+            <div class="yt-feed" data-vlist="videos">${videos.length < VIRTUAL_THRESHOLD ? videos.map(renderYtCard).join('') : ''}</div>
+          </section>
+        ` : ''}
+        ${photos.length ? `
+          <section class="media-section">
+            ${head(L('Ảnh', 'Photos'), photos.length)}
+            <div class="photo-grid" data-vlist="photos">${photos.length < VIRTUAL_THRESHOLD ? photos.map(renderPhotoTile).join('') : ''}</div>
+          </section>
+        ` : ''}
+        ${others.length ? `
+          <section class="media-section">
+            ${head(L('Tệp khác', 'Other files'), others.length)}
+            <div class="ios-card file-list" data-vlist="others">${others.length < VIRTUAL_THRESHOLD ? others.map(renderListItem).join('') : ''}</div>
+          </section>
+        ` : ''}
+      </div>
+      ${footerHtml}
+    `;
+
+    if (videos.length >= VIRTUAL_THRESHOLD) {
+      mountVirtualList(hostEl.querySelector('[data-vlist="videos"]'), videos, renderYtCard, {
+        isList: false,
+        onWindowPainted: (el) => hydrateThumbnails(el),
+      });
+    }
+    if (photos.length >= VIRTUAL_THRESHOLD) {
+      mountVirtualList(hostEl.querySelector('[data-vlist="photos"]'), photos, renderPhotoTile, {
+        isList: false,
+        onWindowPainted: (el) => hydrateThumbnails(el),
+      });
+    }
+    if (others.length >= VIRTUAL_THRESHOLD) {
+      mountVirtualList(hostEl.querySelector('[data-vlist="others"]'), others, renderListItem, {
+        isList: true,
+        onWindowPainted: (el) => hydrateThumbnails(el),
+      });
+    }
+    hydrateThumbnails(hostEl);
+    return;
+  }
+
+  hostEl._orderedItemIds = items.map((i) => i.id);
+
+  if (mode === 'grid3' || mode === 'grid2') {
+    const isGrid2 = mode === 'grid2';
+    if (items.length >= VIRTUAL_THRESHOLD) {
+      hostEl.innerHTML = `<div class="file-grid ${isGrid2 ? 'grid-2' : ''}" data-vlist="grid"></div>${footerHtml}`;
+      mountVirtualList(hostEl.querySelector('[data-vlist="grid"]'), items, (it) => renderGridItem(it, isGrid2), {
+        isList: false,
+        onWindowPainted: (el) => hydrateThumbnails(el),
+      });
+    } else {
+      hostEl.innerHTML = `<div class="file-grid ${isGrid2 ? 'grid-2' : ''}">${items.map((it) => renderGridItem(it, isGrid2)).join('')}</div>${footerHtml}`;
+      hydrateThumbnails(hostEl);
+    }
+    return;
+  }
+
+  // List mode
+  if (items.length >= VIRTUAL_THRESHOLD) {
+    hostEl.innerHTML = `<div class="ios-card file-list" data-vlist="list"></div>${footerHtml}`;
+    mountVirtualList(hostEl.querySelector('[data-vlist="list"]'), items, renderListItem, {
+      isList: true,
+      onWindowPainted: (el) => hydrateThumbnails(el),
+    });
+  } else {
+    hostEl.innerHTML = `<div class="ios-card file-list">${items.map(renderListItem).join('')}</div>${footerHtml}`;
+    hydrateThumbnails(hostEl);
+  }
 }
 
 // ---------- Media layout: folder rail + YouTube-style video feed + photo gallery ----------
@@ -1032,56 +1133,6 @@ function renderPhotoTile(photo) {
   `;
 }
 
-function renderMediaLayout(items) {
-  const folders = [];
-  const videos = [];
-  const photos = [];
-  const others = [];
-  for (const it of items) {
-    const cat = getFileCategory(it);
-    if (it.type === 'folder') folders.push(it);
-    else if (cat === 'video') videos.push(it);
-    else if (cat === 'image') photos.push(it);
-    else others.push(it);
-  }
-  const sectionCount = [folders, videos, photos, others].filter((s) => s.length > 0).length;
-  const head = (label, n) => (sectionCount > 1 ? `
-    <div class="media-section-head">
-      <span>${escapeHtml(label)}</span>
-      <span class="media-section-count">${n}</span>
-    </div>
-  ` : '');
-
-  return `
-    <div class="media-layout">
-      ${folders.length ? `
-        <section class="media-section">
-          ${head(L('Thư mục', 'Folders'), folders.length)}
-          <div class="folder-rail">${folders.map(renderFolderChip).join('')}</div>
-        </section>
-      ` : ''}
-      ${videos.length ? `
-        <section class="media-section">
-          ${head('Video', videos.length)}
-          <div class="yt-feed">${videos.map(renderYtCard).join('')}</div>
-        </section>
-      ` : ''}
-      ${photos.length ? `
-        <section class="media-section">
-          ${head(L('Ảnh', 'Photos'), photos.length)}
-          <div class="photo-grid">${photos.map(renderPhotoTile).join('')}</div>
-        </section>
-      ` : ''}
-      ${others.length ? `
-        <section class="media-section">
-          ${head(L('Tệp khác', 'Other files'), others.length)}
-          ${renderList(others)}
-        </section>
-      ` : ''}
-    </div>
-  `;
-}
-
 function renderTagDots(tags = []) {
   return tags.map((tid) => {
     const tg = COLOR_TAGS.find((c) => c.id === tid);
@@ -1092,33 +1143,10 @@ function renderTagDots(tags = []) {
 // Long-press on any item enters multi-select with that item selected
 let suppressClickUntil = 0;
 
-function attachLongPress(el, onLongPress) {
-  let timer = null;
-  let sx = 0;
-  let sy = 0;
-  const cancel = () => clearTimeout(timer);
-  el.addEventListener('pointerdown', (e) => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
-    if (e.target.closest('[data-more-id]')) return;
-    sx = e.clientX;
-    sy = e.clientY;
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      suppressClickUntil = Date.now() + 700;
-      try { navigator.vibrate?.(12); } catch {}
-      onLongPress();
-    }, 480);
-  });
-  el.addEventListener('pointermove', (e) => {
-    if (Math.hypot(e.clientX - sx, e.clientY - sy) > 10) cancel();
-  });
-  el.addEventListener('pointerup', cancel);
-  el.addEventListener('pointercancel', cancel);
-  el.addEventListener('pointerleave', cancel);
-  el.addEventListener('contextmenu', (e) => e.preventDefault());
-}
-
 function collectSiblingIds(rootEl) {
+  if (Array.isArray(rootEl?._orderedItemIds) && rootEl._orderedItemIds.length > 0) {
+    return rootEl._orderedItemIds;
+  }
   const ids = [];
   const seen = new Set();
   rootEl.querySelectorAll('[data-item-id]').forEach((el) => {
@@ -1136,51 +1164,106 @@ function openFile(item, { edit = false, siblings = null } = {}) {
   Viewer.openViewer(item, { edit, siblings });
 }
 
+/**
+ * Single delegated event controller on the region container (works seamlessly
+ * with Windowed Virtual Scroll — zero per-card listener churn!).
+ */
 function bindItemEvents(rootEl) {
-  if (!rootEl) return;
-  rootEl.querySelector('[data-empty-act="add"]')?.addEventListener('click', openAddActionSheet);
-  rootEl.querySelector('[data-empty-act="demo"]')?.addEventListener('click', handleLoadDemo);
+  if (!rootEl || rootEl.dataset.delegated === '1') return;
+  rootEl.dataset.delegated = '1';
 
-  rootEl.querySelectorAll('[data-more-id]').forEach((btn) => {
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const item = state.itemsById.get(btn.dataset.moreId);
-      if (item) openItemActionSheet(item);
-    });
+  // Delegated long-press for multi-select
+  let lpTimer = null;
+  let sx = 0;
+  let sy = 0;
+  const cancelLp = () => {
+    if (lpTimer) {
+      clearTimeout(lpTimer);
+      lpTimer = null;
+    }
+  };
+
+  rootEl.addEventListener('pointerdown', (e) => {
+    if (state.selectMode) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (e.target.closest('[data-more-id]')) return;
+    const row = e.target.closest('[data-item-id]');
+    if (!row || !rootEl.contains(row)) return;
+    const id = row.dataset.itemId;
+    sx = e.clientX;
+    sy = e.clientY;
+    cancelLp();
+    lpTimer = setTimeout(() => {
+      lpTimer = null;
+      suppressClickUntil = Date.now() + 700;
+      haptic(12);
+      enterSelectMode(id);
+    }, 480);
   });
 
-  rootEl.querySelectorAll('[data-item-id]').forEach((row) => {
-    const id = row.dataset.itemId;
+  rootEl.addEventListener('pointermove', (e) => {
+    if (!lpTimer) return;
+    if (Math.hypot(e.clientX - sx, e.clientY - sy) > 10) cancelLp();
+  }, { passive: true });
+  rootEl.addEventListener('pointerup', cancelLp);
+  rootEl.addEventListener('pointercancel', cancelLp);
+  rootEl.addEventListener('contextmenu', (e) => {
+    if (e.target.closest('[data-item-id]')) e.preventDefault();
+  });
 
-    if (!state.selectMode) {
-      attachLongPress(row, () => enterSelectMode(id));
+  // Delegated click handler
+  rootEl.addEventListener('click', (e) => {
+    const emptyBtn = e.target.closest('[data-empty-act]');
+    if (emptyBtn && rootEl.contains(emptyBtn)) {
+      if (emptyBtn.dataset.emptyAct === 'add') openAddActionSheet();
+      else if (emptyBtn.dataset.emptyAct === 'demo') handleLoadDemo();
+      return;
     }
 
-    row.addEventListener('click', (e) => {
-      if (Date.now() < suppressClickUntil) return;
-      const item = state.itemsById.get(id);
-      if (!item) return;
+    const moreBtn = e.target.closest('[data-more-id]');
+    if (moreBtn && rootEl.contains(moreBtn)) {
+      e.stopPropagation();
+      const item = state.itemsById.get(moreBtn.dataset.moreId);
+      if (item) openItemActionSheet(item);
+      return;
+    }
 
-      // Desktop: Ctrl/Cmd/Shift + click selects like a native file manager
-      if (!state.selectMode && (e.ctrlKey || e.metaKey || e.shiftKey)) {
-        e.preventDefault();
-        enterSelectMode(id);
-        return;
-      }
+    const row = e.target.closest('[data-item-id]');
+    if (!row || !rootEl.contains(row)) return;
+    if (Date.now() < suppressClickUntil) return;
 
-      if (state.selectMode) {
-        if (state.selectedIds.has(id)) state.selectedIds.delete(id);
-        else state.selectedIds.add(id);
-        render();
-        return;
-      }
+    const id = row.dataset.itemId;
+    const item = state.itemsById.get(id);
+    if (!item) return;
 
-      if (item.type === 'folder') {
-        navigateTo('files', item.id);
-      } else {
-        openFile(item, { siblings: collectSiblingIds(rootEl) });
+    // Desktop: Ctrl/Cmd/Shift + click selects like a native file manager
+    if (!state.selectMode && (e.ctrlKey || e.metaKey || e.shiftKey)) {
+      e.preventDefault();
+      enterSelectMode(id);
+      return;
+    }
+
+    if (state.selectMode) {
+      const nowSelected = !state.selectedIds.has(id);
+      if (nowSelected) state.selectedIds.add(id);
+      else state.selectedIds.delete(id);
+      // Instant in-place DOM update: zero re-render, zero scroll jump!
+      row.classList.toggle('selected', nowSelected);
+      const chk = row.querySelector('.select-check');
+      if (chk) {
+        chk.classList.toggle('checked', nowSelected);
+        chk.innerHTML = nowSelected ? Icons.check(12) : '';
       }
-    });
+      renderTopNav();
+      renderSelectionBar();
+      return;
+    }
+
+    if (item.type === 'folder') {
+      navigateTo('files', item.id);
+    } else {
+      openFile(item, { siblings: collectSiblingIds(rootEl) });
+    }
   });
 }
 
@@ -1189,16 +1272,20 @@ function renderRecentTab(container) {
   const activeFiles = state.allItems.filter((i) => !i.trashed && i.type === 'file');
   const activeAll = state.allItems.filter((i) => !i.trashed);
 
-  let bodyHtml = '';
   let listToBind = [];
+  let mountListMode = false;
+  let emptyCustomHtml = null;
+  let staticBodyHtml = '';
+  let catHeaderHtml = '';
   const viewKey = currentViewKey();
 
   if (state.recentSegment === 'recent') {
-    listToBind = [...activeFiles].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 60);
-    bodyHtml = listToBind.length ? renderItemsCollection(listToBind, viewKey) : renderEmptyState();
+    listToBind = [...activeFiles].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 200);
+    mountListMode = true;
   } else if (state.recentSegment === 'starred') {
     listToBind = activeAll.filter((i) => i.starred).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-    bodyHtml = listToBind.length ? renderItemsCollection(listToBind, viewKey) : `
+    mountListMode = true;
+    emptyCustomHtml = `
       <div class="empty-state">
         <div class="empty-icon">${Icons.star(26)}</div>
         <h3 class="empty-title">${escapeHtml(getLang() === 'vi' ? 'Chưa có mục gắn sao' : 'No Starred Items')}</h3>
@@ -1229,15 +1316,15 @@ function renderRecentTab(container) {
         .filter((f) => getFileCategory(f) === state.categoryFilter)
         .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
       const catMeta = cats.find((c) => c.id === state.categoryFilter);
-      bodyHtml = `
+      catHeaderHtml = `
         <div class="list-toolbar">
           <button type="button" class="pill-btn subtle" id="btn-cat-back">${Icons.chevronLeft(15)} ${escapeHtml(catMeta?.label || '')}</button>
           <span class="list-meta">${escapeHtml(t('itemsCount', listToBind.length))}</span>
         </div>
-        ${listToBind.length ? renderItemsCollection(listToBind, viewKey) : renderEmptyState()}
       `;
+      mountListMode = true;
     } else {
-      bodyHtml = `
+      staticBodyHtml = `
         <div class="tools-grid">
           ${cats.map((c) => {
             const st = counts[c.id] || { n: 0, size: 0 };
@@ -1264,7 +1351,8 @@ function renderRecentTab(container) {
       <button type="button" class="segmented-btn ${state.recentSegment === 'categories' ? 'active' : ''}" data-seg="categories">${escapeHtml(t('segCategories'))}</button>
     </div>
 
-    <div id="recent-body">${bodyHtml}</div>
+    ${catHeaderHtml}
+    <div id="recent-body">${mountListMode ? '' : staticBodyHtml}</div>
   `;
 
   container.querySelectorAll('[data-seg]').forEach((b) => {
@@ -1287,8 +1375,11 @@ function renderRecentTab(container) {
   });
 
   state.recentList = listToBind;
-  bindItemEvents(container.querySelector('#recent-body'));
-  hydrateThumbnails(container);
+  const recentBody = container.querySelector('#recent-body');
+  if (mountListMode) {
+    bindItemEvents(recentBody);
+    mountItemsCollection(recentBody, listToBind, viewKey, { footer: false, emptyHtml: emptyCustomHtml });
+  }
 }
 
 // ---------- TAB 3: POWER TOOLS & STORAGE ----------
@@ -1615,9 +1706,14 @@ function getCurrentSelectableItems() {
 }
 
 function exitSelectMode() {
+  const savedY = window.scrollY;
   state.selectMode = false;
   state.selectedIds.clear();
   render();
+  if (savedY > 0) {
+    window.scrollTo({ top: savedY, behavior: 'instant' });
+    window.dispatchEvent(new Event('scroll'));
+  }
 }
 
 function renderSelectionBar() {

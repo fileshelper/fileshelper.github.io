@@ -11,8 +11,10 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 // v2: larger thumbnails (YouTube-style 16:9 cards need ~720px) and ArrayBuffer storage
 const THUMB_VERSION = 2;
 const MAX_EDGE = { image: 540, video: 720, pdf: 480 };
+// Cap live thumbnail ObjectURLs in RAM to avoid iOS Safari Jetsam crashes in huge folders
+const MAX_MEMORY_THUMBS = 220;
 
-const memoryCache = new Map(); // id -> { updatedAt, url, width, height, duration, pageCount }
+const memoryCache = new Map(); // LRU map: id -> { updatedAt, url, width, height, duration, pageCount }
 const inflight = new Map();    // id -> Promise
 const failed = new Map();      // id -> updatedAt (skip repeated failing work in this session)
 
@@ -43,6 +45,9 @@ export function getCachedThumbSync(item) {
   if (!item) return null;
   const entry = memoryCache.get(item.id);
   if (entry && entry.updatedAt === item.updatedAt) {
+    // Refresh LRU recency
+    memoryCache.delete(item.id);
+    memoryCache.set(item.id, entry);
     return entry;
   }
   return null;
@@ -375,9 +380,24 @@ function blobFromRecord(rec) {
   return null;
 }
 
+function evictLruThumbs() {
+  if (memoryCache.size <= MAX_MEMORY_THUMBS) return;
+  let toDrop = memoryCache.size - MAX_MEMORY_THUMBS;
+  const hasDom = typeof document !== 'undefined';
+  for (const [id, entry] of memoryCache.entries()) {
+    if (toDrop <= 0) break;
+    // Never revoke an ObjectURL that is currently mounted in the visible DOM
+    if (hasDom && document.querySelector(`[data-thumb-id="${id}"]`)) continue;
+    if (entry?.url) URL.revokeObjectURL(entry.url);
+    memoryCache.delete(id);
+    toDrop--;
+  }
+}
+
 function rememberEntry(item, meta, blob) {
   const prev = memoryCache.get(item.id);
   if (prev?.url) URL.revokeObjectURL(prev.url);
+  memoryCache.delete(item.id);
   const entry = {
     updatedAt: item.updatedAt,
     url: URL.createObjectURL(blob),
@@ -387,6 +407,7 @@ function rememberEntry(item, meta, blob) {
     pageCount: meta.pageCount || 0,
   };
   memoryCache.set(item.id, entry);
+  evictLruThumbs();
   return entry;
 }
 
