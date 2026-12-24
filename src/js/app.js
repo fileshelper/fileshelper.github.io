@@ -30,14 +30,12 @@ const VALID_VIEWS = ['grid3', 'grid2', 'list'];
 const ALL_VIEWS = ['media', 'grid3', 'grid2', 'list'];
 
 const state = {
-  tab: 'files',            // 'files' | 'recent' | 'tools' | 'manage'
+  tab: 'files',            // 'files' | 'tools' | 'manage'
   currentFolderId: null,   // null = root vault
   searchOpen: false,
   searchQuery: '',
   tagsOpen: false,
   tagFilter: null,         // null or color tag id
-  recentSegment: 'recent', // 'recent' | 'starred' | 'categories'
-  categoryFilter: null,
   viewMode: (() => {
     const saved = localStorage.getItem('fh_view');
     if (VALID_VIEWS.includes(saved)) return saved;
@@ -62,7 +60,6 @@ const state = {
   selectedIds: new Set(),
   allItems: [],
   itemsById: new Map(),
-  recentList: [],
   stats: null,
   installDismissed: localStorage.getItem('fh_install_dismissed') === '1',
 };
@@ -315,12 +312,12 @@ function countFolderChildren(folderId) {
 // ---------- History routing: every screen change is a real history entry ----------
 // URL hash: ""            Files tab, root folder
 //           "#f=<id>"     Files tab, inside a folder
-//           "#t=<tab>"    Recents / Tools / Manage
+//           "#t=<tab>"    Tools / Manage
 //           "#view=<id>"  a file page (owned by viewer.js)
 // This makes the browser Back/Forward buttons, Safari's edge swipe, Android's back
 // gesture and our own iOS Home Screen swipe all behave the same way.
 
-const ROUTE_TABS = ['files', 'recent', 'tools', 'manage'];
+const ROUTE_TABS = ['files', 'tools', 'manage'];
 
 function routeHashFor(tab, folderId) {
   if (tab === 'files') return folderId ? `#f=${encodeURIComponent(folderId)}` : '';
@@ -493,7 +490,6 @@ function isMediaHeavy(items) {
 }
 
 function currentViewKey() {
-  if (state.tab === 'recent') return `recent:${state.recentSegment}:${state.categoryFilter || ''}`;
   if (state.searchQuery.trim() || state.tagFilter) return 'filter';
   return `folder:${state.currentFolderId || 'root'}`;
 }
@@ -654,14 +650,9 @@ function renderTopNav() {
     <button type="button" class="icon-btn primary" id="btn-top-add" aria-label="${escapeHtml(L('Thêm', 'Add'))}">
       ${Icons.plus(19)}
     </button>
-  ` : (state.tab === 'recent' ? `
-    <button type="button" class="icon-btn" id="btn-top-more" aria-label="${escapeHtml(L('Tùy chọn hiển thị', 'View options'))}">
-      ${Icons.more(19)}
-    </button>
-    <button type="button" class="pill-btn subtle" id="btn-lang-quick">${getLang().toUpperCase()}</button>
   ` : `
     <button type="button" class="pill-btn subtle" id="btn-lang-quick">${getLang().toUpperCase()}</button>
-  `);
+  `;
 
   el.innerHTML = `
     <div class="nav-left">${leftHtml}</div>
@@ -688,11 +679,7 @@ function renderTopNav() {
     }
   });
   el.querySelector('#btn-top-more')?.addEventListener('click', () => {
-    if (state.tab === 'recent') {
-      openOptionsMenu(state.recentList, currentViewKey(), { allowSelect: false, allowSort: false, allowTags: false });
-    } else {
-      openOptionsMenu(getVisibleFilesForBrowse(), currentViewKey());
-    }
+    openOptionsMenu(getVisibleFilesForBrowse(), currentViewKey());
   });
   el.querySelector('#btn-top-add')?.addEventListener('click', openAddActionSheet);
   el.querySelector('#btn-lang-quick')?.addEventListener('click', () => {
@@ -706,8 +693,6 @@ function renderMain() {
   main.dataset.tab = state.tab;
   if (state.tab === 'files') {
     renderFilesTab(main);
-  } else if (state.tab === 'recent') {
-    renderRecentTab(main);
   } else if (state.tab === 'tools') {
     renderToolsTab(main);
   } else {
@@ -1267,122 +1252,7 @@ function bindItemEvents(rootEl) {
   });
 }
 
-// ---------- TAB 2: RECENTS & STARRED ----------
-function renderRecentTab(container) {
-  const activeFiles = state.allItems.filter((i) => !i.trashed && i.type === 'file');
-  const activeAll = state.allItems.filter((i) => !i.trashed);
-
-  let listToBind = [];
-  let mountListMode = false;
-  let emptyCustomHtml = null;
-  let staticBodyHtml = '';
-  let catHeaderHtml = '';
-  const viewKey = currentViewKey();
-
-  if (state.recentSegment === 'recent') {
-    listToBind = [...activeFiles].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 200);
-    mountListMode = true;
-  } else if (state.recentSegment === 'starred') {
-    listToBind = activeAll.filter((i) => i.starred).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-    mountListMode = true;
-    emptyCustomHtml = `
-      <div class="empty-state">
-        <div class="empty-icon">${Icons.star(26)}</div>
-        <h3 class="empty-title">${escapeHtml(getLang() === 'vi' ? 'Chưa có mục gắn sao' : 'No Starred Items')}</h3>
-        <p class="empty-desc">${escapeHtml(getLang() === 'vi' ? 'Chạm biểu tượng ••• ở bất kỳ tệp nào để gắn sao truy cập nhanh.' : 'Tap ••• on any file or folder to star it for quick access.')}</p>
-      </div>
-    `;
-  } else {
-    const cats = [
-      { id: 'image',   label: t('catImage'),   color: '#0EA5E9' },
-      { id: 'video',   label: t('catVideo'),   color: '#AF52DE' },
-      { id: 'audio',   label: t('catAudio'),   color: '#FF2D55' },
-      { id: 'pdf',     label: t('catPdf'),     color: '#FF3B30' },
-      { id: 'archive', label: t('catArchive'), color: '#F59E0B' },
-      { id: 'code',    label: t('catCode'),    color: '#5856D6' },
-      { id: 'doc',     label: t('catDoc'),     color: '#24B47E' },
-      { id: 'other',   label: t('catOther'),   color: '#8E8E93' },
-    ];
-    const counts = {};
-    for (const f of activeFiles) {
-      const c = getFileCategory(f);
-      if (!counts[c]) counts[c] = { n: 0, size: 0 };
-      counts[c].n++;
-      counts[c].size += f.size || 0;
-    }
-
-    if (state.categoryFilter) {
-      listToBind = activeFiles
-        .filter((f) => getFileCategory(f) === state.categoryFilter)
-        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-      const catMeta = cats.find((c) => c.id === state.categoryFilter);
-      catHeaderHtml = `
-        <div class="list-toolbar">
-          <button type="button" class="pill-btn subtle" id="btn-cat-back">${Icons.chevronLeft(15)} ${escapeHtml(catMeta?.label || '')}</button>
-          <span class="list-meta">${escapeHtml(t('itemsCount', listToBind.length))}</span>
-        </div>
-      `;
-      mountListMode = true;
-    } else {
-      staticBodyHtml = `
-        <div class="tools-grid">
-          ${cats.map((c) => {
-            const st = counts[c.id] || { n: 0, size: 0 };
-            return `
-              <button type="button" class="tool-card" data-open-cat="${c.id}">
-                <div class="tool-icon" style="background:${c.color}1F;color:${c.color};">${categoryIcon(c.id, 21)}</div>
-                <div class="tool-body">
-                  <div class="tool-title">${escapeHtml(c.label)}</div>
-                  <div class="tool-desc">${escapeHtml(t('itemsCount', st.n))} • ${escapeHtml(formatBytes(st.size))}</div>
-                </div>
-                ${Icons.chevronRight(16)}
-              </button>
-            `;
-          }).join('')}
-        </div>
-      `;
-    }
-  }
-
-  container.innerHTML = `
-    <div class="segmented">
-      <button type="button" class="segmented-btn ${state.recentSegment === 'recent' ? 'active' : ''}" data-seg="recent">${escapeHtml(t('segRecent'))}</button>
-      <button type="button" class="segmented-btn ${state.recentSegment === 'starred' ? 'active' : ''}" data-seg="starred">${escapeHtml(t('segStarred'))}</button>
-      <button type="button" class="segmented-btn ${state.recentSegment === 'categories' ? 'active' : ''}" data-seg="categories">${escapeHtml(t('segCategories'))}</button>
-    </div>
-
-    ${catHeaderHtml}
-    <div id="recent-body">${mountListMode ? '' : staticBodyHtml}</div>
-  `;
-
-  container.querySelectorAll('[data-seg]').forEach((b) => {
-    b.addEventListener('click', () => {
-      state.recentSegment = b.dataset.seg;
-      state.categoryFilter = null;
-      render();
-    });
-  });
-
-  container.querySelectorAll('[data-open-cat]').forEach((b) => {
-    b.addEventListener('click', () => {
-      state.categoryFilter = b.dataset.openCat;
-      render();
-    });
-  });
-  container.querySelector('#btn-cat-back')?.addEventListener('click', () => {
-    state.categoryFilter = null;
-    render();
-  });
-
-  state.recentList = listToBind;
-  const recentBody = container.querySelector('#recent-body');
-  if (mountListMode) {
-    bindItemEvents(recentBody);
-    mountItemsCollection(recentBody, listToBind, viewKey, { footer: false, emptyHtml: emptyCustomHtml });
-  }
-}
-
-// ---------- TAB 3: POWER TOOLS & STORAGE ----------
+// ---------- TAB 2: POWER TOOLS & STORAGE ----------
 function renderToolsTab(container) {
   const st = state.stats || { totalSize: 0, totalFiles: 0, totalFolders: 0, categories: {}, browserQuota: 0 };
   const total = Math.max(st.totalSize, 1);
@@ -1627,7 +1497,7 @@ function renderManageTab(container) {
     <div class="info-callout">
       ${t('iosNoteHtml')}
       <div style="margin-top:6px;font-size:11.5px;opacity:0.85;">
-        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v1.4.1
+        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v1.4.2
       </div>
     </div>
   `;
@@ -1753,7 +1623,6 @@ function renderBottomTabs() {
   const trashCount = state.stats?.trashCount || 0;
   const tabs = [
     { id: 'files',  label: t('tabFiles'),  icon: Icons.folder(20) },
-    { id: 'recent', label: t('tabRecent'), icon: Icons.clock(20) },
     { id: 'tools',  label: t('tabTools'),  icon: Icons.wrench(20) },
     { id: 'manage', label: t('tabManage'), icon: Icons.sliders(20), badge: trashCount },
   ];
@@ -1805,6 +1674,7 @@ function renderSidebarExtra() {
 function triggerFileInput(id) {
   const input = document.getElementById(id);
   if (input) {
+    Lock.beginNativeInteraction();
     input.value = '';
     input.click();
   }
@@ -1945,7 +1815,13 @@ async function handleShareItems(items, forceDownload = false) {
       files.push(new File([blob], it.name, { type: it.mimeType || blob.type || 'application/octet-stream' }));
     }
   }
-  const res = await shareOrDownloadFiles(files, { forceDownload });
+  Lock.beginNativeInteraction();
+  let res;
+  try {
+    res = await shareOrDownloadFiles(files, { forceDownload });
+  } finally {
+    Lock.endNativeInteraction(600);
+  }
   if (res === 'downloaded') {
     showToast(getLang() === 'vi' ? `Đã tải xuống ${files.length} tệp` : `Downloaded ${files.length} file(s)`, 'success');
   }
@@ -1986,7 +1862,12 @@ async function handleFullBackupZip() {
     const zipBlob = await createZipBlob(entries);
     const name = `FilesHelper-Backup-${new Date().toISOString().slice(0, 10)}.zip`;
     const file = new File([zipBlob], name, { type: 'application/zip' });
-    await shareOrDownloadFiles([file]);
+    Lock.beginNativeInteraction();
+    try {
+      await shareOrDownloadFiles([file]);
+    } finally {
+      Lock.endNativeInteraction(600);
+    }
     showToast(t('toastZipCreated', name), 'success');
   } catch (err) {
     showToast(err.message || 'Backup failed', 'error');
@@ -2479,6 +2360,7 @@ function setupInputsAndDrop() {
   };
 
   const handlePicked = async (e) => {
+    Lock.endNativeInteraction(600);
     const input = e.target;
     const files = Array.from(input.files || []);
     if (files.length === 0) return;
@@ -2555,7 +2437,10 @@ function registerServiceWorker() {
   const updateSW = registerSW({
     immediate: true,
     onNeedRefresh() {
-      showUpdateBanner(() => updateSW(true));
+      showUpdateBanner(() => {
+        Lock.markUpdateReload();
+        updateSW(true);
+      });
     },
     onRegisteredSW(_swUrl, registration) {
       if (!registration) return;

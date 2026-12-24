@@ -1362,7 +1362,7 @@ a {
   margin: 0 auto;
   height: var(--tabbar-height);
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(3, 1fr);
   padding: 0 4px;
 }
 
@@ -3281,22 +3281,92 @@ html.viewer-open body {
 }
 
 /* ==========================================================================
-   App lock: lock screen, keypad, settings switch
+   App lock & iOS App Switcher Privacy Shield
    ========================================================================== */
 
-/* Nothing behind the lock screen is painted (also hides it from the iOS app switcher) */
+/* Nothing behind the lock screen or privacy shield is painted (also hides it from iOS App Switcher) */
 html.app-locked .app-shell,
 html.app-locked #viewer-root,
 html.app-locked .sheet-backdrop,
 html.app-locked .selection-bar,
 html.app-locked .import-panel,
-html.app-locked .toast-container {
+html.app-locked .toast-container,
+html.app-locked .update-banner,
+html.privacy-shield-on .app-shell,
+html.privacy-shield-on #viewer-root,
+html.privacy-shield-on .sheet-backdrop,
+html.privacy-shield-on .selection-bar,
+html.privacy-shield-on .import-panel,
+html.privacy-shield-on .toast-container,
+html.privacy-shield-on .update-banner {
   visibility: hidden !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+/* On iOS WebKit, hardware-accelerated video/canvas/img layers inside #viewer-root
+   can still bleed into the App Switcher snapshot unless removed from layout paint. */
+html.app-locked #viewer-root video,
+html.app-locked #viewer-root canvas,
+html.app-locked #viewer-root img,
+html.privacy-shield-on #viewer-root video,
+html.privacy-shield-on #viewer-root canvas,
+html.privacy-shield-on #viewer-root img {
+  display: none !important;
 }
 
 html.app-locked,
-html.app-locked body {
+html.app-locked body,
+html.privacy-shield-on,
+html.privacy-shield-on body {
   overflow: hidden;
+}
+
+/* Pre-mounted instant cover shown on window blur / pagehide / visibilitychange */
+.privacy-shield {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(180deg, #F7F9FC 0%, #E8EEF7 100%);
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+html.privacy-shield-on .privacy-shield {
+  display: flex;
+}
+
+/* When the interactive lock screen is visible, it sits beneath z-index 300 while
+   privacy-shield hides only when the lock screen itself is ready to interact */
+.privacy-shield-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  text-align: center;
+}
+
+.privacy-shield-badge {
+  width: 68px;
+  height: 68px;
+  border-radius: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent, #007AFF);
+  color: #FFFFFF;
+  box-shadow: 0 8px 24px rgba(0, 102, 230, 0.24);
+}
+
+.privacy-shield-title {
+  font-family: var(--font-display);
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
 }
 
 .lock-screen {
@@ -3311,6 +3381,18 @@ html.app-locked body {
   overflow-y: auto;
   -webkit-user-select: none;
   user-select: none;
+}
+
+[data-theme="dark"] .lock-screen,
+[data-theme="dark"] .privacy-shield {
+  background: linear-gradient(180deg, #0B0F14 0%, #111827 100%);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .lock-screen,
+  :root:not([data-theme="light"]) .privacy-shield {
+    background: linear-gradient(180deg, #0B0F14 0%, #111827 100%);
+  }
 }
 
 .lock-inner {

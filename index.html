@@ -31,6 +31,22 @@
           document.documentElement.setAttribute('data-theme', 'light');
         }
       } catch (e) {}
+      // Pre-paint lock guard: if app lock is enabled and this is a fresh launch
+      // (no active session or update-reload grace), hide everything before first paint.
+      try {
+        var rawCfg = localStorage.getItem('fh_lock_v1');
+        var cfg = rawCfg ? JSON.parse(rawCfg) : null;
+        if (cfg && cfg.enabled && cfg.hash && cfg.salt) {
+          var rawSess = sessionStorage.getItem('fh_lock_session_v2');
+          var sess = rawSess ? JSON.parse(rawSess) : null;
+          var now = Date.now();
+          var updateGrace = sess && sess.updateGraceUntil && sess.updateGraceUntil > now;
+          var activeUnlocked = sess && sess.unlocked && (!sess.hiddenAt || (cfg.autoLock > 0 && (now - sess.hiddenAt) < cfg.autoLock));
+          if (!updateGrace && !activeUnlocked) {
+            document.documentElement.classList.add('app-locked', 'privacy-shield-on');
+          }
+        }
+      } catch (e) {}
     })();
   </script>
 
@@ -81,6 +97,19 @@
       <div style="font-size:38px;margin-bottom:8px;">📂</div>
       <div style="font-size:18px;font-weight:700;color:var(--text-primary);">Thả tệp vào đây để nhập</div>
       <div style="font-size:13.5px;color:var(--text-secondary);margin-top:4px;">100% cục bộ, không tải lên máy chủ</div>
+    </div>
+  </div>
+
+  <!-- Pre-mounted iOS App Switcher / Multitasking Privacy Shield (0ms paint, zero network) -->
+  <div id="privacy-shield" class="privacy-shield" aria-hidden="true">
+    <div class="privacy-shield-inner">
+      <div class="privacy-shield-badge">
+        <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="4" y="11" width="16" height="10" rx="2.5"></rect>
+          <path d="M8 11V7.5a4 4 0 0 1 8 0V11"></path>
+        </svg>
+      </div>
+      <div class="privacy-shield-title">FilesHelper</div>
     </div>
   </div>
 

@@ -19,8 +19,10 @@ const L = (vi, en) => (getLang() === 'vi' ? vi : en);
 
 const CONFIG_KEY = 'fh_lock_v1';
 const FAIL_KEY = 'fh_lock_fail_v1';
+const SESSION_KEY = 'fh_lock_session_v2';
 const PIN_LENGTH = 6;
 const PBKDF2_ITERATIONS = 150000;
+const DEFAULT_AUTO_LOCK_MS = 60 * 1000;
 
 export const AUTO_LOCK_OPTIONS = [
   { ms: 0, vi: 'Ngay khi rời ứng dụng', en: 'Immediately' },
@@ -34,6 +36,73 @@ let lockRoot = null;
 let hiddenAt = 0;
 let onUnlockCallback = null;
 let bioAvailablePromise = null;
+let nativeInteractionUntil = 0;
+let nativeClearTimer = null;
+
+function loadSession() {
+  try {
+    return JSON.parse(sessionStorage.getItem(SESSION_KEY) || 'null');
+  } catch {
+    return null;
+  }
+}
+
+function saveSession(obj) {
+  try {
+    if (obj) sessionStorage.setItem(SESSION_KEY, JSON.stringify(obj));
+    else sessionStorage.removeItem(SESSION_KEY);
+  } catch {}
+}
+
+function markSessionUnlocked() {
+  saveSession({ unlocked: true, at: Date.now(), hiddenAt: 0 });
+}
+
+function markSessionHidden(ts) {
+  const prev = loadSession();
+  if (prev?.unlocked) {
+    saveSession({ ...prev, hiddenAt: ts });
+  }
+}
+
+function isNativeInteractionActive() {
+  return nativeInteractionUntil > Date.now();
+}
+
+/**
+ * Call right before opening an iOS native sheet (file picker, photo picker,
+ * Web Share sheet, or WebAuthn enrollment) so the temporary window blur /
+ * visibility change does not falsely lock the active session.
+ */
+export function beginNativeInteraction(maxMs = 120000) {
+  if (nativeClearTimer) {
+    clearTimeout(nativeClearTimer);
+    nativeClearTimer = null;
+  }
+  nativeInteractionUntil = Date.now() + maxMs;
+}
+
+export function endNativeInteraction(graceMs = 600) {
+  if (nativeClearTimer) clearTimeout(nativeClearTimer);
+  nativeClearTimer = setTimeout(() => {
+    nativeInteractionUntil = 0;
+    nativeClearTimer = null;
+  }, graceMs);
+}
+
+/**
+ * Call right before a Service Worker update reload so the active unlocked
+ * session continues smoothly after the reload without asking for passcode again.
+ */
+export function markUpdateReload() {
+  if (!isLockEnabled() || locked) return;
+  saveSession({
+    unlocked: true,
+    at: Date.now(),
+    hiddenAt: 0,
+    updateGraceUntil: Date.now() + 20000,
+  });
+}
 
 // ==========================================================================
 // Config & crypto helpers
@@ -100,7 +169,7 @@ async function buildPinConfig(pin, previous = null) {
     iter: PBKDF2_ITERATIONS,
     length: PIN_LENGTH,
     bio: previous?.bio || null,
-    autoLock: previous?.autoLock ?? 0,
+    autoLock: previous?.autoLock ?? DEFAULT_AUTO_LOCK_MS,
   };
 }
 
@@ -158,47 +227,57 @@ export function isBiometricAvailable() {
 }
 
 async function enrollBiometric() {
-  const cred = await navigator.credentials.create({
-    publicKey: {
-      challenge: crypto.getRandomValues(new Uint8Array(32)),
-      rp: { name: 'FilesHelper' },
-      user: {
-        id: crypto.getRandomValues(new Uint8Array(16)),
-        name: 'FilesHelper',
-        displayName: L('Khóa ứng dụng FilesHelper', 'FilesHelper app lock'),
+  beginNativeInteraction(65000);
+  try {
+    const cred = await navigator.credentials.create({
+      publicKey: {
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        rp: { name: 'FilesHelper' },
+        user: {
+          id: crypto.getRandomValues(new Uint8Array(16)),
+          name: 'FilesHelper',
+          displayName: L('Khóa ứng dụng FilesHelper', 'FilesHelper app lock'),
+        },
+        pubKeyCredParams: [
+          { type: 'public-key', alg: -7 },   // ES256
+          { type: 'public-key', alg: -257 }, // RS256
+        ],
+        authenticatorSelection: {
+          authenticatorAttachment: 'platform',
+          userVerification: 'required',
+          residentKey: 'preferred',
+        },
+        attestation: 'none',
+        timeout: 60000,
       },
-      pubKeyCredParams: [
-        { type: 'public-key', alg: -7 },   // ES256
-        { type: 'public-key', alg: -257 }, // RS256
-      ],
-      authenticatorSelection: {
-        authenticatorAttachment: 'platform',
-        userVerification: 'required',
-        residentKey: 'preferred',
-      },
-      attestation: 'none',
-      timeout: 60000,
-    },
-  });
-  if (!cred) throw new Error('No credential');
-  return toB64(cred.rawId);
+    });
+    if (!cred) throw new Error('No credential');
+    return toB64(cred.rawId);
+  } finally {
+    endNativeInteraction(500);
+  }
 }
 
 async function verifyBiometric() {
   const cfg = loadConfig();
   if (!cfg?.bio?.id) return false;
-  const assertion = await navigator.credentials.get({
-    publicKey: {
-      challenge: crypto.getRandomValues(new Uint8Array(32)),
-      allowCredentials: [{ type: 'public-key', id: fromB64(cfg.bio.id), transports: ['internal', 'hybrid'] }],
-      userVerification: 'required',
-      timeout: 60000,
-    },
-  });
-  if (!assertion) return false;
-  const authData = new Uint8Array(assertion.response.authenticatorData);
-  const userVerified = authData.length > 32 && (authData[32] & 0x04) !== 0;
-  return toB64(assertion.rawId) === cfg.bio.id && userVerified;
+  beginNativeInteraction(65000);
+  try {
+    const assertion = await navigator.credentials.get({
+      publicKey: {
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        allowCredentials: [{ type: 'public-key', id: fromB64(cfg.bio.id), transports: ['internal', 'hybrid'] }],
+        userVerification: 'required',
+        timeout: 60000,
+      },
+    });
+    if (!assertion) return false;
+    const authData = new Uint8Array(assertion.response.authenticatorData);
+    const userVerified = authData.length > 32 && (authData[32] & 0x04) !== 0;
+    return toB64(assertion.rawId) === cfg.bio.id && userVerified;
+  } finally {
+    endNativeInteraction(400);
+  }
 }
 
 // ==========================================================================
@@ -484,22 +563,85 @@ function renderForgotPanel() {
   });
 }
 
-export function lockNow() {
+function showPrivacyShield() {
+  if (!isLockEnabled()) return;
+  pauseMedia();
+  document.documentElement.classList.add('privacy-shield-on');
+  // Force synchronous style flush so WebKit commits the cover layer before iOS
+  // captures the App Switcher (multitasking) snapshot.
+  void document.documentElement.offsetHeight;
+}
+
+function hidePrivacyShield() {
+  document.documentElement.classList.remove('privacy-shield-on');
+}
+
+export function lockNow({ keepShield = false } = {}) {
   if (!isLockEnabled()) return;
   locked = true;
+  hiddenAt = 0;
+  saveSession(null);
   pauseMedia();
   closeSheet();
   document.documentElement.classList.add('app-locked');
-  renderLockScreen();
+  if (keepShield || document.visibilityState === 'hidden') {
+    // Keep the zero-latency pre-mounted privacy shield up while backgrounded;
+    // defer building the interactive keypad / triggering Face ID until visible.
+    document.documentElement.classList.add('privacy-shield-on');
+    void document.documentElement.offsetHeight;
+  } else {
+    renderLockScreen();
+    hidePrivacyShield();
+  }
 }
 
 function unlock() {
   locked = false;
-  document.documentElement.classList.remove('app-locked');
+  hiddenAt = 0;
+  markSessionUnlocked();
+  document.documentElement.classList.remove('app-locked', 'privacy-shield-on');
   lockRoot?._keypad?.detach();
   lockRoot?.remove();
   lockRoot = null;
   if (typeof onUnlockCallback === 'function') onUnlockCallback();
+}
+
+function handleReturnToApp() {
+  const cfg = loadConfig();
+  if (!cfg) {
+    hidePrivacyShield();
+    return;
+  }
+  if (document.visibilityState !== 'visible') return;
+
+  if (isNativeInteractionActive()) {
+    endNativeInteraction(600);
+    if (!locked) {
+      hiddenAt = 0;
+      markSessionUnlocked();
+      hidePrivacyShield();
+    }
+    return;
+  }
+
+  const sess = loadSession();
+  const leftAt = hiddenAt || sess?.hiddenAt || 0;
+  hiddenAt = 0;
+
+  if (locked) {
+    if (!lockRoot) renderLockScreen();
+    hidePrivacyShield();
+    return;
+  }
+
+  const autoLockMs = cfg.autoLock ?? 0;
+  if (leftAt > 0 && Date.now() - leftAt >= autoLockMs) {
+    lockNow();
+    return;
+  }
+
+  markSessionUnlocked();
+  hidePrivacyShield();
 }
 
 /**
@@ -507,19 +649,68 @@ function unlock() {
  */
 export function initLock({ onUnlock = null } = {}) {
   onUnlockCallback = onUnlock;
-  if (isLockEnabled()) lockNow();
 
-  document.addEventListener('visibilitychange', () => {
-    const cfg = loadConfig();
-    if (!cfg || locked) return;
-    if (document.visibilityState === 'hidden') {
-      hiddenAt = Date.now();
-      // Lock before iOS takes the app-switcher snapshot
-      if (!cfg.autoLock) lockNow();
-    } else if (hiddenAt && Date.now() - hiddenAt >= (cfg.autoLock || 0)) {
+  const cfg = loadConfig();
+  if (cfg) {
+    const sess = loadSession();
+    const now = Date.now();
+    const autoLockMs = cfg.autoLock ?? 0;
+    const hasUpdateGrace = Boolean(sess?.updateGraceUntil && sess.updateGraceUntil > now);
+    const hasActiveSession = Boolean(
+      sess?.unlocked &&
+      (!sess.hiddenAt || (autoLockMs > 0 && (now - sess.hiddenAt) < autoLockMs))
+    );
+
+    if (hasUpdateGrace || hasActiveSession) {
+      locked = false;
+      hiddenAt = 0;
+      markSessionUnlocked();
+      document.documentElement.classList.remove('app-locked', 'privacy-shield-on');
+    } else {
       lockNow();
     }
+  } else {
+    document.documentElement.classList.remove('app-locked', 'privacy-shield-on');
+  }
+
+  // 1. window blur fires FIRST on iOS when swiping up to App Switcher / Control Center
+  window.addEventListener('blur', () => {
+    if (!loadConfig() || isNativeInteractionActive()) return;
+    showPrivacyShield();
   });
+
+  // 2. pagehide fires when backgrounding or unloading on iOS WebKit
+  window.addEventListener('pagehide', () => {
+    const c = loadConfig();
+    if (!c || isNativeInteractionActive()) return;
+    showPrivacyShield();
+    if (!locked) {
+      hiddenAt = Date.now();
+      markSessionHidden(hiddenAt);
+      if (!(c.autoLock ?? 0)) lockNow({ keepShield: true });
+    }
+  });
+
+  // 3. visibilitychange handles true backgrounding & resume
+  document.addEventListener('visibilitychange', () => {
+    const c = loadConfig();
+    if (!c) return;
+    if (document.visibilityState === 'hidden') {
+      if (isNativeInteractionActive()) return;
+      showPrivacyShield();
+      if (!locked) {
+        hiddenAt = Date.now();
+        markSessionHidden(hiddenAt);
+        if (!(c.autoLock ?? 0)) lockNow({ keepShield: true });
+      }
+    } else {
+      handleReturnToApp();
+    }
+  });
+
+  // 4. focus / pageshow smoothly unveil the privacy shield if session is still valid
+  window.addEventListener('focus', handleReturnToApp);
+  window.addEventListener('pageshow', handleReturnToApp);
 }
 
 // ==========================================================================
@@ -546,6 +737,7 @@ async function enableLockFlow(onChanged) {
   if (!pin) return;
   saveConfig(await buildPinConfig(pin));
   clearFailures();
+  markSessionUnlocked();
   showToast(L('Đã bật khóa ứng dụng', 'App lock enabled'), 'success');
   onChanged?.();
   if (await isBiometricAvailable()) {
@@ -676,8 +868,8 @@ export async function openSecuritySheet(onChanged) {
         </button>
       </div>
       <div class="info-callout">${escapeHtml(L(
-        'Dữ liệu trong bộ nhớ trình duyệt không được mã hóa; khóa chỉ chặn việc mở giao diện ứng dụng.',
-        'Data in browser storage is not encrypted; the lock only blocks opening the app interface.'
+        'Khi bật khóa, màn hình luôn được che kín ngay lập tức trong chế độ đa nhiệm (App Switcher) và tự khóa khi đóng ứng dụng. Dữ liệu trong bộ nhớ trình duyệt không được mã hóa.',
+        'When enabled, your screen is always hidden immediately in the App Switcher and locks when the app is closed. Data in browser storage is not encrypted.'
       ))}</div>
     `,
     onMount(backdrop, close) {
@@ -751,6 +943,8 @@ export async function openSecuritySheet(onChanged) {
         if (!(await requireCurrentPin(L('Tắt khóa ứng dụng', 'Turn off app lock')))) return;
         saveConfig(null);
         clearFailures();
+        saveSession(null);
+        hidePrivacyShield();
         showToast(L('Đã tắt khóa ứng dụng', 'App lock turned off'), 'success');
         onChanged?.();
       });
