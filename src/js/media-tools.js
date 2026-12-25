@@ -26,7 +26,8 @@ import { getLang, escapeHtml, formatBytes, getExtension, splitFilename, t } from
 import { Icons } from './icons.js';
 import * as Storage from './storage.js';
 import * as Thumbnails from './thumbnails.js';
-import { openSheet, showToast } from './ui.js';
+import * as Hist from './nav-history.js';
+import { showToast } from './ui.js';
 
 const L = (vi, en) => (getLang() === 'vi' ? vi : en);
 
@@ -35,9 +36,16 @@ const FFMPEG_CORE_CDNS = [
   'https://unpkg.com/@ffmpeg/core@0.13.0/dist/esm',
 ];
 
-const IOS_WARN_BYTES = 80 * 1024 * 1024;
-const IOS_MAX_BYTES = 150 * 1024 * 1024;
-const DESKTOP_MAX_BYTES = 300 * 1024 * 1024;
+const IOS_WARN_BYTES = 150 * 1024 * 1024;
+const DESKTOP_WARN_BYTES = 500 * 1024 * 1024;
+// Practical WASM32 linear-memory hard ceiling (~1.5 GB) so JS doesn't throw RangeError before FFmpeg starts
+const WASM32_HARD_BYTES = 1500 * 1024 * 1024;
+
+function studioHash(tag) {
+  const cur = (window.location.hash || '').replace(/([#&])studio=[^&]*/g, '').replace(/&$/, '');
+  if (!cur || cur === '#') return `#studio=${tag}`;
+  return `${cur}&studio=${tag}`;
+}
 
 function isIOSDevice() {
   if (typeof navigator === 'undefined') return false;
@@ -340,14 +348,13 @@ async function runFfmpegJob({
   onProgress,
   signal,
 }) {
-  const blob = await Storage.getBlob(item);
+  let blob = await Storage.getBlob(item);
   if (!blob) throw new Error(L('Không đọc được tệp video', 'Could not read video file'));
 
-  const maxBytes = isIOSDevice() ? IOS_MAX_BYTES : DESKTOP_MAX_BYTES;
-  if (blob.size > maxBytes) {
+  if (blob.size > WASM32_HARD_BYTES) {
     throw new Error(L(
-      `Tệp quá lớn (${formatBytes(blob.size)}). Giới hạn an toàn trên thiết bị này là ${formatBytes(maxBytes)} để tránh crash trình duyệt.`,
-      `File too large (${formatBytes(blob.size)}). Safety cap on this device is ${formatBytes(maxBytes)} to prevent browser crashes.`
+      `Tệp (${formatBytes(blob.size)}) vượt quá giới hạn bộ nhớ WASM 32-bit của trình duyệt (~1.5 GB). Bạn vẫn có thể chụp ảnh khung hình gốc tức thì ở tab GIF & Chụp ảnh.`,
+      `File (${formatBytes(blob.size)}) exceeds browser WASM32 memory ceiling (~1.5 GB). You can still capture instant native frames in GIF & Frame.`
     ));
   }
 
@@ -362,14 +369,17 @@ async function runFfmpegJob({
   const inExt = getExtension(item.name) || 'mp4';
   const inName = `input.${inExt}`;
   const outName = `output.${outputExt}`;
+  let inDeleted = false;
 
   try {
     ffmpeg = await createSingleThreadFfmpeg({ onProgress, onStage });
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
     onStage?.(L('Đang nạp video vào bộ nhớ đệm xử lý…', 'Staging video into memory…'));
-    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let bytes = new Uint8Array(await blob.arrayBuffer());
+    blob = null; // Release JS Blob reference early
     await ffmpeg.writeFile(inName, bytes);
+    bytes = null; // Free JS copy before running FFmpeg to minimize peak RAM
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
     onStage?.(L('Đang xử lý bằng FFmpeg…', 'Processing with FFmpeg…'));
@@ -379,6 +389,12 @@ async function runFfmpegJob({
     if (code !== 0) {
       throw new Error(L('FFmpeg không xử lý được cấu hình này (thử đổi định dạng hoặc tắt chế độ copy)', 'FFmpeg could not process this configuration (try another format or toggle fast copy)'));
     }
+
+    // Delete input from WASM MEMFS *before* reading output into JS to cut peak RAM by ~33%!
+    try {
+      await ffmpeg.deleteFile(inName);
+      inDeleted = true;
+    } catch {}
 
     onStage?.(L('Đang lưu tệp kết quả…', 'Saving output file…'));
     const data = await ffmpeg.readFile(outName);
@@ -396,7 +412,9 @@ async function runFfmpegJob({
     return { name: finalName, size: outBlob.size };
   } finally {
     signal?.removeEventListener('abort', onAbort);
-    try { await ffmpeg?.deleteFile(inName); } catch {}
+    if (!inDeleted) {
+      try { await ffmpeg?.deleteFile(inName); } catch {}
+    }
     try { await ffmpeg?.deleteFile(outName); } catch {}
     try { ffmpeg?.terminate(); } catch {}
     ffmpeg = null;
@@ -426,25 +444,46 @@ async function captureVideoFrameBlob(videoEl, mime = 'image/jpeg') {
 }
 
 // ==========================================================================
-// 1. Video Studio Pro Sheet (5 Integrated Tools for a Video)
+// 1. Dedicated Full-Screen Video Studio Pro Page (5 Integrated Tools)
+//    No bottom-sheet swipe-down accidents — spacious full-viewport studio!
 // ==========================================================================
 
-export function openMediaToolsSheet(item, { onDone = null } = {}) {
+export async function openMediaToolsSheet(item, { onDone = null } = {}) {
   if (!item || item.type !== 'file') return;
+
+  document.querySelectorAll('.video-studio-page').forEach((el) => el.remove());
+
   let abortCtrl = null;
-  let mode = 'trim'; // 'trim' | 'compress' | 'transform' | 'gif' | 'audio'
+  let mode = 'trim'; // 'trim' | 'transform' | 'compress' | 'gif' | 'audio'
   let durationSec = Thumbnails.getCachedThumbSync(item)?.duration || 0;
   let previewUrl = null;
   let previewStopTimer = null;
+  let destroyed = false;
+  let pushedHist = false;
 
-  const isLargeIos = isIOSDevice() && (item.size || 0) > IOS_WARN_BYTES;
+  const warnThreshold = isIOSDevice() ? IOS_WARN_BYTES : DESKTOP_WARN_BYTES;
+  const isLargeFile = (item.size || 0) > warnThreshold;
 
-  openSheet({
-    title: L('Studio Video Pro (FFmpeg)', 'Video Studio Pro (FFmpeg)'),
-    bodyHtml: `
-      <div class="media-preview-head">
-        <div class="vs-video-stage" id="mt-video-stage">
-          <video id="mt-video" class="media-mini-video" playsinline webkit-playsinline controls preload="metadata"></video>
+  const page = document.createElement('div');
+  page.className = 'img-studio-overlay video-studio-page';
+  page.setAttribute('role', 'dialog');
+  page.setAttribute('aria-modal', 'true');
+  page.innerHTML = `
+    <header class="ist-header">
+      <button type="button" class="ist-hbtn" id="mt-cancel">${Icons.chevronLeft(20)}<span>${escapeHtml(t('back'))}</span></button>
+      <div class="ist-htitle">
+        <strong>${escapeHtml(L('Studio Video Pro', 'Video Studio Pro'))}</strong>
+        <span id="mt-meta-sub">${escapeHtml(item.name)} • ${escapeHtml(formatBytes(item.size))}${durationSec ? ` • ${formatSec(durationSec)}` : ''}</span>
+      </div>
+      <div class="ist-hactions">
+        <button type="button" class="ist-save-btn" id="mt-run">${Icons.film(14)} <span id="mt-run-label">${escapeHtml(L('Xuất', 'Export'))}</span></button>
+      </div>
+    </header>
+
+    <div class="vs-workspace">
+      <div class="vs-stage-col">
+        <div class="vs-video-stage vs-full-stage" id="mt-video-stage">
+          <video id="mt-video" class="vs-full-video" playsinline webkit-playsinline controls preload="metadata"></video>
           <div class="vs-crop-overlay" id="mt-crop-overlay" hidden>
             <div class="ist-crop-box" id="mt-crop-box">
               <div class="ist-crop-grid">
@@ -457,271 +496,304 @@ export function openMediaToolsSheet(item, { onDone = null } = {}) {
             </div>
           </div>
         </div>
-        <div class="media-file-meta">
-          <strong>${escapeHtml(item.name)}</strong>
-          <span id="mt-meta-sub">${escapeHtml(formatBytes(item.size))}${durationSec ? ` • ${formatSec(durationSec)}` : ''}</span>
+
+        <div id="mt-progress-wrap" class="ai-progress-wrap vs-progress" style="display:none;">
+          <div class="ai-progress-head">
+            <span id="mt-stage">…</span>
+            <button type="button" class="pill-btn danger" id="mt-stop" style="height:26px;font-size:11.5px;">${escapeHtml(L('Hủy', 'Cancel'))}</button>
+          </div>
+          <div class="ai-progress-track"><div class="ai-progress-fill" id="mt-fill" style="width:0%;"></div></div>
         </div>
       </div>
 
-      ${isLargeIos ? `
-        <div class="info-callout" style="margin-bottom:10px;">
-          ${escapeHtml(L('Video lớn trên iOS — chế độ Cắt nhanh (-c copy), Tách M4A và Chụp khung hình an toàn RAM nhất; nén/crop lại nên dùng cho đoạn ngắn.', 'Large video on iOS — Fast Trim (-c copy), M4A copy, and Frame Grab are safest; re-encoding/cropping works best on shorter clips.'))}
-        </div>
-      ` : ''}
+      <div class="vs-controls-col">
+        ${isLargeFile ? `
+          <div class="vs-ram-note">
+            ${escapeHtml(L(
+              `Video dung lượng lớn (${formatBytes(item.size)}): FFmpeg chạy trong RAM trình duyệt — ưu tiên Cắt nhanh (-c copy), Tách M4A hoặc Chụp khung hình (0ms) để nhẹ RAM nhất. Bạn vẫn có thể chạy mọi tính năng bình thường.`,
+              `Large video (${formatBytes(item.size)}): FFmpeg runs in browser RAM — Fast Trim (-c copy), M4A copy, and instant Frame Grab use minimal RAM. You can still run any mode.`
+            ))}
+          </div>
+        ` : ''}
 
-      <div class="vs-tab-strip" role="tablist">
-        <button type="button" class="vs-tab active" data-mt-mode="trim">${escapeHtml(L('Cắt & Tốc độ', 'Trim & Speed'))}</button>
-        <button type="button" class="vs-tab" data-mt-mode="transform">${escapeHtml(L('Crop & Đổi cỡ', 'Crop & Resize'))}</button>
-        <button type="button" class="vs-tab" data-mt-mode="compress">${escapeHtml(L('Nén & Định dạng', 'Compress'))}</button>
-        <button type="button" class="vs-tab" data-mt-mode="gif">${escapeHtml(L('GIF & Chụp ảnh', 'GIF & Frame'))}</button>
-        <button type="button" class="vs-tab" data-mt-mode="audio">${escapeHtml(L('Âm thanh', 'Audio'))}</button>
-      </div>
-
-      <!-- TAB 1: Trim & Speed -->
-      <div id="mt-panel-trim">
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-          <div class="form-group" style="margin-bottom:8px;">
-            <label class="form-label" for="mt-start">${escapeHtml(L('Bắt đầu (mm:ss.s)', 'Start (mm:ss.s)'))}</label>
-            <div style="display:flex;gap:6px;">
-              <input id="mt-start" class="form-input" value="00:00.0" />
-              <button type="button" class="mini-btn" id="mt-mark-start" title="${escapeHtml(L('Lấy mốc đang phát', 'Use current time'))}">⏱</button>
+        <!-- TAB 1: Trim & Speed -->
+        <div id="mt-panel-trim" class="vs-panel-card">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <div class="form-group" style="margin-bottom:8px;">
+              <label class="form-label" for="mt-start">${escapeHtml(L('Bắt đầu (mm:ss.s)', 'Start (mm:ss.s)'))}</label>
+              <div style="display:flex;gap:6px;">
+                <input id="mt-start" class="form-input" value="00:00.0" />
+                <button type="button" class="mini-btn" id="mt-mark-start" title="${escapeHtml(L('Lấy mốc đang phát', 'Use current time'))}">⏱</button>
+              </div>
+            </div>
+            <div class="form-group" style="margin-bottom:8px;">
+              <label class="form-label" for="mt-end">${escapeHtml(L('Kết thúc (mm:ss.s)', 'End (mm:ss.s)'))}</label>
+              <div style="display:flex;gap:6px;">
+                <input id="mt-end" class="form-input" value="${formatSec(Math.min(durationSec || 30, 30), true)}" />
+                <button type="button" class="mini-btn" id="mt-mark-end" title="${escapeHtml(L('Lấy mốc đang phát', 'Use current time'))}">⏱</button>
+              </div>
             </div>
           </div>
-          <div class="form-group" style="margin-bottom:8px;">
-            <label class="form-label" for="mt-end">${escapeHtml(L('Kết thúc (mm:ss.s)', 'End (mm:ss.s)'))}</label>
-            <div style="display:flex;gap:6px;">
-              <input id="mt-end" class="form-input" value="${formatSec(Math.min(durationSec || 30, 30), true)}" />
-              <button type="button" class="mini-btn" id="mt-mark-end" title="${escapeHtml(L('Lấy mốc đang phát', 'Use current time'))}">⏱</button>
+          <div style="display:grid;grid-template-columns:1fr auto;gap:10px;align-items:end;margin-bottom:8px;">
+            <div class="form-group" style="margin:0;">
+              <label class="form-label" for="mt-speed">${escapeHtml(L('Tốc độ phát', 'Playback Speed'))}</label>
+              <select id="mt-speed" class="form-input">
+                <option value="0.5">0.5× (${escapeHtml(L('Chậm 2 lần', 'Slow-mo'))})</option>
+                <option value="0.75">0.75×</option>
+                <option value="1" selected>1.0× (${escapeHtml(L('Bình thường — cắt siêu nhanh', 'Normal — fast copy'))})</option>
+                <option value="1.25">1.25×</option>
+                <option value="1.5">1.5× (${escapeHtml(L('Nhanh', 'Fast'))})</option>
+                <option value="2">2.0× (${escapeHtml(L('Tua nhanh 2×', '2× Speed'))})</option>
+              </select>
+            </div>
+            <button type="button" class="ist-tool-btn accent" id="mt-preview-clip" style="height:38px;">▶ ${escapeHtml(L('Xem thử', 'Preview'))}</button>
+          </div>
+          <label class="ai-org-tag-opt vs-check">
+            <input type="checkbox" id="mt-trim-mute" />
+            <span>${escapeHtml(L('Xóa âm thanh (Tắt tiếng video)', 'Remove audio track (Mute video)'))}</span>
+          </label>
+        </div>
+
+        <!-- TAB 2: Interactive Visual Crop, Custom Resize, Rotate & Flip -->
+        <div id="mt-panel-transform" class="vs-panel-card" style="display:none;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+            <span class="vs-sec-label">${escapeHtml(L('Kéo khung trực tiếp trên video để Crop', 'Drag the box on the video to Crop'))}</span>
+            <button type="button" class="ist-chip" id="mt-crop-reset">${escapeHtml(L('Đặt lại khung', 'Reset Crop'))}</button>
+          </div>
+          <div class="ist-chip-row" style="margin-bottom:6px;">
+            <button type="button" class="ist-chip active" data-vaspect="free">${escapeHtml(L('Tự do', 'Free'))}</button>
+            <button type="button" class="ist-chip" data-vaspect="16:9">16:9</button>
+            <button type="button" class="ist-chip" data-vaspect="9:16">9:16</button>
+            <button type="button" class="ist-chip" data-vaspect="1:1">1:1</button>
+            <button type="button" class="ist-chip" data-vaspect="4:3">4:3</button>
+            <button type="button" class="ist-chip" data-vaspect="3:4">3:4</button>
+          </div>
+          <div class="vs-crop-readout" id="mt-crop-readout">${escapeHtml(L('Vùng crop: Toàn khung hình gốc', 'Crop area: Full original frame'))}</div>
+
+          <div class="vs-sec-label" style="margin:10px 0 6px;">${escapeHtml(L('Đổi kích thước đầu ra (Resize)', 'Output Size (Resize)'))}</div>
+          <div class="ist-chip-row" style="margin-bottom:8px;">
+            <button type="button" class="ist-chip active" data-vresize="orig">${escapeHtml(L('Giữ nguyên', 'Original'))}</button>
+            <button type="button" class="ist-chip" data-vresize="1080">1080p</button>
+            <button type="button" class="ist-chip" data-vresize="720">720p</button>
+            <button type="button" class="ist-chip" data-vresize="480">480p</button>
+            <button type="button" class="ist-chip" data-vresize="360">360p</button>
+            <button type="button" class="ist-chip" data-vresize="custom">${escapeHtml(L('Tùy chỉnh W×H', 'Custom W×H'))}</button>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:6px;">
+            <div class="form-group" style="margin:0;">
+              <label class="form-label" for="mt-res-w">${escapeHtml(L('Rộng (Width px)', 'Width (px)'))}</label>
+              <input id="mt-res-w" type="number" min="64" max="3840" step="2" class="form-input" placeholder="${escapeHtml(L('Tự động', 'Auto'))}" />
+            </div>
+            <div class="form-group" style="margin:0;">
+              <label class="form-label" for="mt-res-h">${escapeHtml(L('Cao (Height px)', 'Height (px)'))}</label>
+              <input id="mt-res-h" type="number" min="64" max="3840" step="2" class="form-input" placeholder="${escapeHtml(L('Tự động', 'Auto'))}" />
+            </div>
+          </div>
+          <label class="ai-org-tag-opt vs-check" style="margin:4px 0 10px;">
+            <input type="checkbox" id="mt-res-lock" checked />
+            <span>${escapeHtml(L('Giữ đúng tỷ lệ khung hình khi nhập Rộng / Cao', 'Lock aspect ratio when typing Width / Height'))}</span>
+          </label>
+
+          <div style="display:grid;grid-template-columns:1fr auto;gap:10px;align-items:center;">
+            <div class="form-group" style="margin:0;">
+              <label class="form-label" for="mt-rot">${escapeHtml(L('Xoay video', 'Rotate'))}</label>
+              <select id="mt-rot" class="form-input" style="height:36px;">
+                <option value="none" selected>${escapeHtml(L('Không xoay', 'None'))}</option>
+                <option value="cw90">${escapeHtml(L('Xoay 90° phải', 'Rotate 90° CW'))}</option>
+                <option value="ccw90">${escapeHtml(L('Xoay 90° trái', 'Rotate 90° CCW'))}</option>
+                <option value="180">${escapeHtml(L('Xoay 180°', 'Rotate 180°'))}</option>
+              </select>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:4px;padding-top:18px;">
+              <label class="ai-org-tag-opt vs-check" style="margin:0;">
+                <input type="checkbox" id="mt-fliph" />
+                <span>${escapeHtml(L('Lật ngang', 'Flip H'))}</span>
+              </label>
+              <label class="ai-org-tag-opt vs-check" style="margin:0;">
+                <input type="checkbox" id="mt-flipv" />
+                <span>${escapeHtml(L('Lật dọc', 'Flip V'))}</span>
+              </label>
             </div>
           </div>
         </div>
-        <div style="display:grid;grid-template-columns:1fr auto;gap:10px;align-items:end;margin-bottom:8px;">
-          <div class="form-group" style="margin:0;">
-            <label class="form-label" for="mt-speed">${escapeHtml(L('Tốc độ phát', 'Playback Speed'))}</label>
-            <select id="mt-speed" class="form-input">
-              <option value="0.5">0.5× (${escapeHtml(L('Chậm 2 lần', 'Slow-mo'))})</option>
-              <option value="0.75">0.75×</option>
-              <option value="1" selected>1.0× (${escapeHtml(L('Bình thường — cắt siêu nhanh', 'Normal — fast copy'))})</option>
-              <option value="1.25">1.25×</option>
-              <option value="1.5">1.5× (${escapeHtml(L('Nhanh', 'Fast'))})</option>
-              <option value="2">2.0× (${escapeHtml(L('Tua nhanh 2×', '2× Speed'))})</option>
-            </select>
-          </div>
-          <button type="button" class="pill-btn subtle" id="mt-preview-clip" style="height:38px;">▶ ${escapeHtml(L('Xem thử', 'Preview'))}</button>
-        </div>
-        <label class="ai-org-tag-opt" style="margin:6px 0 0;">
-          <input type="checkbox" id="mt-trim-mute" />
-          <span>${escapeHtml(L('Xóa âm thanh (Tắt tiếng video)', 'Remove audio track (Mute video)'))}</span>
-        </label>
-      </div>
 
-      <!-- TAB 2: Compress & Resize -->
-      <div id="mt-panel-compress" style="display:none;">
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-          <div class="form-group">
-            <label class="form-label" for="mt-comp-res">${escapeHtml(L('Độ phân giải', 'Resolution'))}</label>
-            <select id="mt-comp-res" class="form-input">
-              <option value="0">${escapeHtml(L('Giữ nguyên gốc', 'Keep Original'))}</option>
-              <option value="1080">1080p Full HD</option>
-              <option value="720" selected>720p HD (${escapeHtml(L('Cân bằng', 'Balanced'))})</option>
-              <option value="480">480p (${escapeHtml(L('Siêu nhẹ gửi tin nhắn', 'Compact'))})</option>
-            </select>
+        <!-- TAB 3: Compress & Format -->
+        <div id="mt-panel-compress" class="vs-panel-card" style="display:none;">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <div class="form-group">
+              <label class="form-label" for="mt-comp-res">${escapeHtml(L('Độ phân giải', 'Resolution'))}</label>
+              <select id="mt-comp-res" class="form-input">
+                <option value="0">${escapeHtml(L('Giữ nguyên gốc', 'Keep Original'))}</option>
+                <option value="1080">1080p Full HD</option>
+                <option value="720" selected>720p HD (${escapeHtml(L('Cân bằng', 'Balanced'))})</option>
+                <option value="480">480p (${escapeHtml(L('Siêu nhẹ gửi tin nhắn', 'Compact'))})</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="mt-comp-crf">${escapeHtml(L('Mức nén (Chất lượng)', 'Compression Quality'))}</label>
+              <select id="mt-comp-crf" class="form-input">
+                <option value="22">${escapeHtml(L('Cao (CRF 22)', 'High (CRF 22)'))}</option>
+                <option value="26" selected>${escapeHtml(L('Cân bằng (CRF 26)', 'Balanced (CRF 26)'))}</option>
+                <option value="30">${escapeHtml(L('Nhẹ tối đa (CRF 30)', 'Smallest (CRF 30)'))}</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="mt-comp-fps">${escapeHtml(L('Tốc độ khung hình (FPS)', 'Frame Rate (FPS)'))}</label>
+              <select id="mt-comp-fps" class="form-input">
+                <option value="0" selected>${escapeHtml(L('Giữ nguyên', 'Keep Original'))}</option>
+                <option value="30">30 fps</option>
+                <option value="24">24 fps (${escapeHtml(L('Điện ảnh', 'Cinema'))})</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="mt-comp-fmt">${escapeHtml(L('Định dạng đầu ra', 'Output Format'))}</label>
+              <select id="mt-comp-fmt" class="form-input">
+                <option value="mp4" selected>MP4 (H.264 + AAC)</option>
+                <option value="webm">WebM (VP8)</option>
+              </select>
+            </div>
           </div>
-          <div class="form-group">
-            <label class="form-label" for="mt-comp-crf">${escapeHtml(L('Mức nén (Chất lượng)', 'Compression Quality'))}</label>
-            <select id="mt-comp-crf" class="form-input">
-              <option value="22">${escapeHtml(L('Cao (CRF 22)', 'High (CRF 22)'))}</option>
-              <option value="26" selected>${escapeHtml(L('Cân bằng (CRF 26)', 'Balanced (CRF 26)'))}</option>
-              <option value="30">${escapeHtml(L('Nhẹ tối đa (CRF 30)', 'Smallest (CRF 30)'))}</option>
-            </select>
-          </div>
-          <div class="form-group">
-            <label class="form-label" for="mt-comp-fps">${escapeHtml(L('Tốc độ khung hình (FPS)', 'Frame Rate (FPS)'))}</label>
-            <select id="mt-comp-fps" class="form-input">
-              <option value="0" selected>${escapeHtml(L('Giữ nguyên', 'Keep Original'))}</option>
-              <option value="30">30 fps</option>
-              <option value="24">24 fps (${escapeHtml(L('Điện ảnh', 'Cinema'))})</option>
-            </select>
-          </div>
-          <div class="form-group">
-            <label class="form-label" for="mt-comp-fmt">${escapeHtml(L('Định dạng đầu ra', 'Output Format'))}</label>
-            <select id="mt-comp-fmt" class="form-input">
-              <option value="mp4" selected>MP4 (H.264 + AAC)</option>
-              <option value="webm">WebM (VP8)</option>
-            </select>
-          </div>
+          <label class="ai-org-tag-opt vs-check" style="margin:2px 0 0;">
+            <input type="checkbox" id="mt-comp-mute" />
+            <span>${escapeHtml(L('Tắt tiếng để giảm thêm dung lượng', 'Mute audio to reduce file size'))}</span>
+          </label>
         </div>
-        <label class="ai-org-tag-opt" style="margin:2px 0 0;">
-          <input type="checkbox" id="mt-comp-mute" />
-          <span>${escapeHtml(L('Tắt tiếng để giảm thêm dung lượng', 'Mute audio to reduce file size'))}</span>
-        </label>
-      </div>
 
-      <!-- TAB 2: Interactive Visual Crop, Custom Resize, Rotate & Flip -->
-      <div id="mt-panel-transform" style="display:none;">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
-          <span style="font-size:12px;font-weight:700;color:var(--text-secondary);">${escapeHtml(L('Kéo khung trực tiếp trên video để Crop', 'Drag the box on the video to Crop'))}</span>
-          <button type="button" class="mini-btn" id="mt-crop-reset">${escapeHtml(L('Đặt lại khung', 'Reset Crop'))}</button>
-        </div>
-        <div class="vs-chip-row" style="margin-bottom:6px;">
-          <button type="button" class="vs-chip active" data-vaspect="free">${escapeHtml(L('Tự do', 'Free'))}</button>
-          <button type="button" class="vs-chip" data-vaspect="16:9">16:9</button>
-          <button type="button" class="vs-chip" data-vaspect="9:16">9:16</button>
-          <button type="button" class="vs-chip" data-vaspect="1:1">1:1</button>
-          <button type="button" class="vs-chip" data-vaspect="4:3">4:3</button>
-          <button type="button" class="vs-chip" data-vaspect="3:4">3:4</button>
-        </div>
-        <div class="vs-crop-readout" id="mt-crop-readout">${escapeHtml(L('Vùng crop: Toàn khung hình gốc', 'Crop area: Full original frame'))}</div>
-
-        <div style="font-size:12px;font-weight:700;color:var(--text-secondary);margin:10px 0 6px;">${escapeHtml(L('Đổi kích thước đầu ra (Resize)', 'Output Size (Resize)'))}</div>
-        <div class="vs-chip-row" style="margin-bottom:8px;">
-          <button type="button" class="vs-chip active" data-vresize="orig">${escapeHtml(L('Giữ nguyên', 'Original'))}</button>
-          <button type="button" class="vs-chip" data-vresize="1080">1080p</button>
-          <button type="button" class="vs-chip" data-vresize="720">720p</button>
-          <button type="button" class="vs-chip" data-vresize="480">480p</button>
-          <button type="button" class="vs-chip" data-vresize="360">360p</button>
-          <button type="button" class="vs-chip" data-vresize="custom">${escapeHtml(L('Tùy chỉnh W×H', 'Custom W×H'))}</button>
-        </div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:6px;">
-          <div class="form-group" style="margin:0;">
-            <label class="form-label" for="mt-res-w">${escapeHtml(L('Rộng (Width px)', 'Width (px)'))}</label>
-            <input id="mt-res-w" type="number" min="64" max="3840" step="2" class="form-input" placeholder="${escapeHtml(L('Tự động', 'Auto'))}" />
-          </div>
-          <div class="form-group" style="margin:0;">
-            <label class="form-label" for="mt-res-h">${escapeHtml(L('Cao (Height px)', 'Height (px)'))}</label>
-            <input id="mt-res-h" type="number" min="64" max="3840" step="2" class="form-input" placeholder="${escapeHtml(L('Tự động', 'Auto'))}" />
-          </div>
-        </div>
-        <label class="ai-org-tag-opt" style="margin:4px 0 10px;">
-          <input type="checkbox" id="mt-res-lock" checked />
-          <span>${escapeHtml(L('Giữ đúng tỷ lệ khung hình khi nhập Rộng / Cao', 'Lock aspect ratio when typing Width / Height'))}</span>
-        </label>
-
-        <div style="display:grid;grid-template-columns:1fr auto;gap:10px;align-items:center;">
-          <div class="form-group" style="margin:0;">
-            <label class="form-label" for="mt-rot">${escapeHtml(L('Xoay video', 'Rotate'))}</label>
-            <select id="mt-rot" class="form-input" style="height:36px;">
-              <option value="none" selected>${escapeHtml(L('Không xoay', 'None'))}</option>
-              <option value="cw90">${escapeHtml(L('Xoay 90° phải', 'Rotate 90° CW'))}</option>
-              <option value="ccw90">${escapeHtml(L('Xoay 90° trái', 'Rotate 90° CCW'))}</option>
-              <option value="180">${escapeHtml(L('Xoay 180°', 'Rotate 180°'))}</option>
-            </select>
-          </div>
-          <div style="display:flex;flex-direction:column;gap:4px;padding-top:18px;">
-            <label class="ai-org-tag-opt" style="margin:0;">
-              <input type="checkbox" id="mt-fliph" />
-              <span>${escapeHtml(L('Lật ngang', 'Flip H'))}</span>
-            </label>
-            <label class="ai-org-tag-opt" style="margin:0;">
-              <input type="checkbox" id="mt-flipv" />
-              <span>${escapeHtml(L('Lật dọc', 'Flip V'))}</span>
-            </label>
-          </div>
-        </div>
-      </div>
-
-      <!-- TAB 4: Animated GIF & Instant Frame Capture -->
-      <div id="mt-panel-gif" style="display:none;">
-        <div class="ios-card" style="padding:10px 12px;margin-bottom:10px;">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <!-- TAB 4: Animated GIF & Instant Frame Capture -->
+        <div id="mt-panel-gif" class="vs-panel-card" style="display:none;">
+          <div class="vs-grab-card">
             <div>
-              <div style="font-size:13.5px;font-weight:700;color:var(--text-primary);">${escapeHtml(L('Chụp ảnh khung hình gốc tức thì', 'Instant Native-Res Frame Grab'))}</div>
-              <div style="font-size:11.5px;color:var(--text-secondary);">${escapeHtml(L('Dừng video ở khoảnh khắc đẹp rồi bấm chụp (0ms, không cần FFmpeg)', 'Pause at any frame and capture crisp JPG/PNG instantly'))}</div>
+              <div style="font-size:13.5px;font-weight:700;color:#FFFFFF;">${escapeHtml(L('Chụp ảnh khung hình gốc tức thì', 'Instant Native-Res Frame Grab'))}</div>
+              <div style="font-size:11.5px;color:rgba(255,255,255,0.68);">${escapeHtml(L('Dừng video ở khoảnh khắc đẹp rồi chụp — chạy tức thì trên mọi dung lượng video', 'Pause at any frame and capture crisp JPG/PNG on any file size'))}</div>
             </div>
             <div style="display:flex;gap:6px;">
-              <button type="button" class="pill-btn solid" id="mt-grab-jpg" style="height:32px;font-size:12px;">JPG</button>
-              <button type="button" class="pill-btn subtle" id="mt-grab-png" style="height:32px;font-size:12px;">PNG</button>
+              <button type="button" class="ist-save-btn" id="mt-grab-jpg" style="height:30px;font-size:12px;">JPG</button>
+              <button type="button" class="ist-tool-btn" id="mt-grab-png" style="height:30px;font-size:12px;">PNG</button>
+            </div>
+          </div>
+
+          <div class="vs-sec-label" style="margin:10px 0 6px;">${escapeHtml(L('Xuất ảnh động GIF (2-pass Palette sắc nét)', 'Export Animated GIF (2-Pass Pro Palette)'))}</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <div class="form-group">
+              <label class="form-label" for="mt-gif-start">${escapeHtml(L('Bắt đầu (mm:ss.s)', 'Start'))}</label>
+              <div style="display:flex;gap:6px;">
+                <input id="mt-gif-start" class="form-input" value="00:00.0" />
+                <button type="button" class="mini-btn" id="mt-gif-mark">⏱</button>
+              </div>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="mt-gif-dur">${escapeHtml(L('Độ dài (giây, tối đa 15s)', 'Duration (sec, max 15s)'))}</label>
+              <input id="mt-gif-dur" type="number" min="1" max="15" step="0.5" class="form-input" value="4" />
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="mt-gif-fps">FPS</label>
+              <select id="mt-gif-fps" class="form-input">
+                <option value="8">8 fps (${escapeHtml(L('Nhẹ', 'Light'))})</option>
+                <option value="12" selected>12 fps (${escapeHtml(L('Mượt', 'Smooth'))})</option>
+                <option value="15">15 fps (${escapeHtml(L('Rất mượt', 'Silky'))})</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="mt-gif-w">${escapeHtml(L('Chiều rộng', 'Width'))}</label>
+              <select id="mt-gif-w" class="form-input">
+                <option value="320">320 px</option>
+                <option value="480" selected>480 px (${escapeHtml(L('Khuyên dùng', 'Recommended'))})</option>
+                <option value="640">640 px (HD)</option>
+              </select>
             </div>
           </div>
         </div>
 
-        <div style="font-size:12.5px;font-weight:700;color:var(--text-secondary);margin-bottom:6px;">${escapeHtml(L('Xuất ảnh động GIF (2-pass Palette sắc nét)', 'Export Animated GIF (2-Pass Pro Palette)'))}</div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-          <div class="form-group">
-            <label class="form-label" for="mt-gif-start">${escapeHtml(L('Bắt đầu (mm:ss.s)', 'Start'))}</label>
-            <div style="display:flex;gap:6px;">
-              <input id="mt-gif-start" class="form-input" value="00:00.0" />
-              <button type="button" class="mini-btn" id="mt-gif-mark">⏱</button>
+        <!-- TAB 5: Audio Pro -->
+        <div id="mt-panel-audio" class="vs-panel-card" style="display:none;">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <div class="form-group">
+              <label class="form-label" for="mt-audio-fmt">${escapeHtml(L('Định dạng âm thanh', 'Audio Format'))}</label>
+              <select id="mt-audio-fmt" class="form-input">
+                <option value="m4a" selected>M4A / AAC (${escapeHtml(L('Siêu nhanh', 'Fast'))})</option>
+                <option value="mp3_192">MP3 192 kbps (${escapeHtml(L('Chất lượng cao', 'High'))})</option>
+                <option value="mp3_128">MP3 128 kbps (${escapeHtml(L('Nhẹ + ID3', 'Compact'))})</option>
+                <option value="wav">WAV (${escapeHtml(L('Không nén', 'Lossless'))})</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="mt-audio-vol">${escapeHtml(L('Âm lượng', 'Volume Gain'))}</label>
+              <select id="mt-audio-vol" class="form-input">
+                <option value="0.5">50% (${escapeHtml(L('Nhỏ hơn', 'Quieter'))})</option>
+                <option value="1" selected>100% (${escapeHtml(L('Nguyên bản', 'Original'))})</option>
+                <option value="1.5">150% (${escapeHtml(L('Tăng vừa', 'Boost'))})</option>
+                <option value="2">200% (${escapeHtml(L('Tăng mạnh', 'Loud'))})</option>
+              </select>
             </div>
           </div>
-          <div class="form-group">
-            <label class="form-label" for="mt-gif-dur">${escapeHtml(L('Độ dài (giây, tối đa 15s)', 'Duration (sec, max 15s)'))}</label>
-            <input id="mt-gif-dur" type="number" min="1" max="15" step="0.5" class="form-input" value="4" />
-          </div>
-          <div class="form-group">
-            <label class="form-label" for="mt-gif-fps">FPS</label>
-            <select id="mt-gif-fps" class="form-input">
-              <option value="8">8 fps (${escapeHtml(L('Nhẹ', 'Light'))})</option>
-              <option value="12" selected>12 fps (${escapeHtml(L('Mượt', 'Smooth'))})</option>
-              <option value="15">15 fps (${escapeHtml(L('Rất mượt', 'Silky'))})</option>
-            </select>
-          </div>
-          <div class="form-group">
-            <label class="form-label" for="mt-gif-w">${escapeHtml(L('Chiều rộng', 'Width'))}</label>
-            <select id="mt-gif-w" class="form-input">
-              <option value="320">320 px</option>
-              <option value="480" selected>480 px (${escapeHtml(L('Khuyên dùng', 'Recommended'))})</option>
-              <option value="640">640 px (HD)</option>
-            </select>
+          <div style="display:flex;gap:14px;flex-wrap:wrap;">
+            <label class="ai-org-tag-opt vs-check" style="margin:0;">
+              <input type="checkbox" id="mt-audio-range" />
+              <span>${escapeHtml(L('Chỉ tách đoạn Bắt đầu → Kết thúc ở tab Cắt', 'Use Start → End range from Trim tab'))}</span>
+            </label>
+            <label class="ai-org-tag-opt vs-check" style="margin:0;">
+              <input type="checkbox" id="mt-audio-fade" />
+              <span>${escapeHtml(L('Hiệu ứng vào/ra êm (Fade in/out)', 'Smooth fade in/out'))}</span>
+            </label>
           </div>
         </div>
       </div>
+    </div>
 
-      <!-- TAB 5: Audio Pro -->
-      <div id="mt-panel-audio" style="display:none;">
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-          <div class="form-group">
-            <label class="form-label" for="mt-audio-fmt">${escapeHtml(L('Định dạng âm thanh', 'Audio Format'))}</label>
-            <select id="mt-audio-fmt" class="form-input">
-              <option value="m4a" selected>M4A / AAC (${escapeHtml(L('Siêu nhanh', 'Fast'))})</option>
-              <option value="mp3_192">MP3 192 kbps (${escapeHtml(L('Chất lượng cao', 'High'))})</option>
-              <option value="mp3_128">MP3 128 kbps (${escapeHtml(L('Nhẹ + ID3', 'Compact'))})</option>
-              <option value="wav">WAV (${escapeHtml(L('Không nén', 'Lossless'))})</option>
-            </select>
-          </div>
-          <div class="form-group">
-            <label class="form-label" for="mt-audio-vol">${escapeHtml(L('Âm lượng', 'Volume Gain'))}</label>
-            <select id="mt-audio-vol" class="form-input">
-              <option value="0.5">50% (${escapeHtml(L('Nhỏ hơn', 'Quieter'))})</option>
-              <option value="1" selected>100% (${escapeHtml(L('Nguyên bản', 'Original'))})</option>
-              <option value="1.5">150% (${escapeHtml(L('Tăng vừa', 'Boost'))})</option>
-              <option value="2">200% (${escapeHtml(L('Tăng mạnh', 'Loud'))})</option>
-            </select>
-          </div>
-        </div>
-        <div style="display:flex;gap:14px;flex-wrap:wrap;">
-          <label class="ai-org-tag-opt" style="margin:0;">
-            <input type="checkbox" id="mt-audio-range" />
-            <span>${escapeHtml(L('Chỉ tách đoạn Bắt đầu → Kết thúc ở tab Cắt', 'Use Start → End range from Trim tab'))}</span>
-          </label>
-          <label class="ai-org-tag-opt" style="margin:0;">
-            <input type="checkbox" id="mt-audio-fade" />
-            <span>${escapeHtml(L('Hiệu ứng vào/ra êm (Fade in/out)', 'Smooth fade in/out'))}</span>
-          </label>
-        </div>
-      </div>
+    <nav class="ist-tabs" role="tablist">
+      <button type="button" class="ist-tab active" data-mt-mode="trim">${Icons.scissors(18)}<span>${escapeHtml(L('Cắt & Tốc độ', 'Trim'))}</span></button>
+      <button type="button" class="ist-tab" data-mt-mode="transform">${Icons.crop(18)}<span>${escapeHtml(L('Crop & Cỡ', 'Crop/Size'))}</span></button>
+      <button type="button" class="ist-tab" data-mt-mode="compress">${Icons.sliders(18)}<span>${escapeHtml(L('Nén video', 'Compress'))}</span></button>
+      <button type="button" class="ist-tab" data-mt-mode="gif">${Icons.image(18)}<span>${escapeHtml(L('GIF & Chụp', 'GIF/Grab'))}</span></button>
+      <button type="button" class="ist-tab" data-mt-mode="audio">${Icons.audio(18)}<span>${escapeHtml(L('Âm thanh', 'Audio'))}</span></button>
+    </nav>
+  `;
 
-      <div id="mt-progress-wrap" class="ai-progress-wrap" style="display:none;margin-top:12px;">
-        <div class="ai-progress-head">
-          <span id="mt-stage">…</span>
-          <button type="button" class="pill-btn danger" id="mt-stop" style="height:26px;font-size:11.5px;">${escapeHtml(L('Hủy', 'Cancel'))}</button>
-        </div>
-        <div class="ai-progress-track"><div class="ai-progress-fill" id="mt-fill" style="width:0%;"></div></div>
-      </div>
-    `,
-    footerHtml: `
-      <button type="button" class="btn btn-secondary" id="mt-cancel">${escapeHtml(t('close'))}</button>
-      <button type="button" class="btn btn-primary" id="mt-run">${Icons.film(16)} <span id="mt-run-label">${escapeHtml(L('Xuất video', 'Export Video'))}</span></button>
-    `,
-    onClose() {
-      clearTimeout(previewStopTimer);
-      abortCtrl?.abort();
-      if (previewUrl) {
-        URL.revokeObjectURL(previewUrl);
-        previewUrl = null;
-      }
-    },
-    async onMount(backdrop, close) {
+  document.body.appendChild(page);
+  document.documentElement.classList.add('studio-open');
+  try {
+    Hist.push({ fhStudio: 'video' }, studioHash('video'));
+    pushedHist = true;
+  } catch {}
+
+  const backdrop = page;
+  const close = (fromPop = false) => {
+    if (destroyed) return;
+    destroyed = true;
+    clearTimeout(previewStopTimer);
+    abortCtrl?.abort();
+    window.removeEventListener('popstate', onPopState);
+    window.removeEventListener('resize', onResize);
+    document.removeEventListener('keydown', onKeyDown);
+    if (previewUrl) {
+      URL.revokeObjectURL(previewUrl);
+      previewUrl = null;
+    }
+    page.remove();
+    if (!document.querySelector('.img-studio-overlay')) {
+      document.documentElement.classList.remove('studio-open');
+    }
+    if (!fromPop && pushedHist && history.state?.fhStudio === 'video') {
+      pushedHist = false;
+      history.back();
+    }
+  };
+
+  const onPopState = () => {
+    if (!/studio=video/.test(window.location.hash || '')) {
+      close(true);
+    }
+  };
+  const onKeyDown = (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      close(false);
+    }
+  };
+  const onResize = () => requestAnimationFrame(syncVideoCropOverlay);
+  window.addEventListener('popstate', onPopState);
+  window.addEventListener('resize', onResize);
+  document.addEventListener('keydown', onKeyDown);
       const videoEl = backdrop.querySelector('#mt-video');
       const videoStageEl = backdrop.querySelector('#mt-video-stage');
       const cropOverlayEl = backdrop.querySelector('#mt-crop-overlay');
@@ -924,13 +996,13 @@ export function openMediaToolsSheet(item, { onDone = null } = {}) {
       const runBtn = backdrop.querySelector('#mt-run');
       const runLabel = backdrop.querySelector('#mt-run-label');
 
-      backdrop.querySelector('#mt-cancel').addEventListener('click', close);
+      backdrop.querySelector('#mt-cancel').addEventListener('click', () => close(false));
       backdrop.querySelector('#mt-stop').addEventListener('click', () => abortCtrl?.abort());
 
       // Load video preview locally
       try {
         const blob = await Storage.getBlob(item);
-        if (blob && videoEl.isConnected) {
+        if (blob && videoEl.isConnected && !destroyed) {
           previewUrl = URL.createObjectURL(blob);
           videoEl.src = previewUrl;
           videoEl.addEventListener('loadedmetadata', () => {
@@ -941,7 +1013,7 @@ export function openMediaToolsSheet(item, { onDone = null } = {}) {
             if (Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
               durationSec = videoEl.duration;
               const dims = vidW ? ` • ${vidW}×${vidH}` : '';
-              subEl.textContent = `${formatBytes(item.size)} • ${formatSec(durationSec)}${dims}`;
+              subEl.textContent = `${item.name} • ${formatBytes(item.size)} • ${formatSec(durationSec)}${dims}`;
               endInput.value = formatSec(Math.min(durationSec, 30), true);
             }
             syncVideoCropOverlay();
@@ -951,13 +1023,13 @@ export function openMediaToolsSheet(item, { onDone = null } = {}) {
 
       const syncRunButtonLabel = () => {
         const map = {
-          trim: L('Xuất đoạn cắt', 'Export Trimmed Video'),
-          compress: L('Nén & xuất video', 'Compress & Export'),
-          transform: L('Xuất video đã Crop / Resize', 'Export Cropped / Resized'),
-          gif: L('Xuất ảnh động GIF', 'Export Animated GIF'),
-          audio: L('Xuất tệp âm thanh', 'Export Audio'),
+          trim: L('Xuất cắt', 'Export Trim'),
+          compress: L('Nén', 'Compress'),
+          transform: L('Xuất Crop', 'Export Crop'),
+          gif: L('Xuất GIF', 'Export GIF'),
+          audio: L('Xuất nhạc', 'Export Audio'),
         };
-        runLabel.textContent = map[mode] || L('Bắt đầu xử lý', 'Start');
+        runLabel.textContent = map[mode] || L('Xuất', 'Export');
       };
 
       backdrop.querySelectorAll('[data-mt-mode]').forEach((btn) => {
@@ -1141,7 +1213,7 @@ export function openMediaToolsSheet(item, { onDone = null } = {}) {
 
           showToast(L(`Đã xuất ${res.name} (${formatBytes(res.size)})`, `Exported ${res.name} (${formatBytes(res.size)})`), 'success');
           if (typeof onDone === 'function') await onDone();
-          close();
+          close(false);
         } catch (err) {
           progWrap.style.display = 'none';
           if (err?.name !== 'AbortError') {
@@ -1152,12 +1224,10 @@ export function openMediaToolsSheet(item, { onDone = null } = {}) {
           abortCtrl = null;
         }
       });
-    },
-  });
 }
 
 // ==========================================================================
-// 2. Multi-Clip Video Merger (`openVideoMergeSheet`)
+// 2. Multi-Clip Video Merger (Dedicated Full-Screen Page)
 // ==========================================================================
 
 export function openVideoMergeSheet({ allItems = [], parentFolderId = null, onDone = null } = {}) {
@@ -1167,37 +1237,83 @@ export function openVideoMergeSheet({ allItems = [], parentFolderId = null, onDo
     return;
   }
 
+  document.querySelectorAll('.video-studio-page').forEach((el) => el.remove());
+
   let selected = videos.slice(0, 2).map((v) => v.id);
   let abortCtrl = null;
+  let destroyed = false;
+  let pushedHist = false;
 
-  openSheet({
-    title: L('Gộp nhiều Video thành 1 tệp MP4', 'Merge Videos into One MP4'),
-    bodyHtml: `
-      <p class="pdf-merge-hint">${escapeHtml(L(
-        'Chọn các video cùng định dạng (MP4/MOV) và sắp xếp thứ tự. Gộp siêu nhanh bằng concat stream-copy (giữ nguyên chất lượng, nhẹ RAM).',
-        'Select compatible videos (MP4/MOV) and order them. Fast stream-copy concatenation preserves original quality with minimal RAM.'
-      ))}</p>
-      <div class="form-group">
-        <label class="form-label" for="vm-out-name">${escapeHtml(L('Tên video đầu ra', 'Output Filename'))}</label>
-        <input id="vm-out-name" class="form-input" value="Merged-Video.mp4" />
+  const page = document.createElement('div');
+  page.className = 'img-studio-overlay video-studio-page';
+  page.setAttribute('role', 'dialog');
+  page.setAttribute('aria-modal', 'true');
+  page.innerHTML = `
+    <header class="ist-header">
+      <button type="button" class="ist-hbtn" id="vm-cancel">${Icons.chevronLeft(20)}<span>${escapeHtml(t('back'))}</span></button>
+      <div class="ist-htitle">
+        <strong>${escapeHtml(L('Gộp nhiều Video', 'Merge Videos'))}</strong>
+        <span>${escapeHtml(L('Stream-copy MP4 nhanh, giữ nguyên chất lượng', 'Fast stream-copy MP4 concatenation'))}</span>
       </div>
-      <div class="pdf-merge-list" id="vm-list"></div>
-      <div id="vm-progress-wrap" class="ai-progress-wrap" style="display:none;margin-top:10px;">
-        <div class="ai-progress-head">
-          <span id="vm-stage">…</span>
-          <button type="button" class="pill-btn danger" id="vm-stop" style="height:26px;font-size:11.5px;">${escapeHtml(L('Hủy', 'Cancel'))}</button>
+      <div class="ist-hactions">
+        <button type="button" class="ist-save-btn" id="vm-run">${Icons.film(14)} ${escapeHtml(L('Gộp', 'Merge'))}</button>
+      </div>
+    </header>
+
+    <div class="vs-merge-body">
+      <div class="vs-panel-card" style="max-width:680px;margin:0 auto;width:100%;">
+        <p class="vs-sec-label" style="margin:0 0 10px;line-height:1.45;">${escapeHtml(L(
+          'Chọn các video cùng định dạng (MP4/MOV) và sắp xếp thứ tự. Gộp siêu nhanh bằng concat stream-copy.',
+          'Select compatible videos (MP4/MOV) and order them. Fast stream-copy concatenation preserves original quality.'
+        ))}</p>
+        <div class="form-group">
+          <label class="form-label" for="vm-out-name">${escapeHtml(L('Tên video đầu ra', 'Output Filename'))}</label>
+          <input id="vm-out-name" class="form-input" value="Merged-Video.mp4" />
         </div>
-        <div class="ai-progress-track"><div class="ai-progress-fill" id="vm-fill" style="width:8%;"></div></div>
+        <div class="pdf-merge-list vs-merge-list" id="vm-list"></div>
+        <div id="vm-progress-wrap" class="ai-progress-wrap vs-progress" style="display:none;margin-top:12px;">
+          <div class="ai-progress-head">
+            <span id="vm-stage">…</span>
+            <button type="button" class="pill-btn danger" id="vm-stop" style="height:26px;font-size:11.5px;">${escapeHtml(L('Hủy', 'Cancel'))}</button>
+          </div>
+          <div class="ai-progress-track"><div class="ai-progress-fill" id="vm-fill" style="width:8%;"></div></div>
+        </div>
       </div>
-    `,
-    footerHtml: `
-      <button type="button" class="btn btn-secondary" id="vm-cancel">${escapeHtml(t('cancel'))}</button>
-      <button type="button" class="btn btn-primary" id="vm-run">${Icons.film(16)} ${escapeHtml(L('Gộp Video', 'Merge Videos'))}</button>
-    `,
-    onClose() {
-      abortCtrl?.abort();
-    },
-    onMount(backdrop, close) {
+    </div>
+  `;
+
+  document.body.appendChild(page);
+  document.documentElement.classList.add('studio-open');
+  try {
+    Hist.push({ fhStudio: 'vmerge' }, studioHash('vmerge'));
+    pushedHist = true;
+  } catch {}
+
+  const backdrop = page;
+  const close = (fromPop = false) => {
+    if (destroyed) return;
+    destroyed = true;
+    abortCtrl?.abort();
+    window.removeEventListener('popstate', onPopState);
+    document.removeEventListener('keydown', onKeyDown);
+    page.remove();
+    if (!document.querySelector('.img-studio-overlay')) {
+      document.documentElement.classList.remove('studio-open');
+    }
+    if (!fromPop && pushedHist && history.state?.fhStudio === 'vmerge') {
+      pushedHist = false;
+      history.back();
+    }
+  };
+  const onPopState = () => {
+    if (!/studio=vmerge/.test(window.location.hash || '')) close(true);
+  };
+  const onKeyDown = (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); close(false); }
+  };
+  window.addEventListener('popstate', onPopState);
+  document.addEventListener('keydown', onKeyDown);
+
       const listEl = backdrop.querySelector('#vm-list');
       const outNameEl = backdrop.querySelector('#vm-out-name');
       const progWrap = backdrop.querySelector('#vm-progress-wrap');
@@ -1219,7 +1335,7 @@ export function openVideoMergeSheet({ allItems = [], parentFolderId = null, onDo
             <div class="pdf-merge-row ${checked ? 'checked' : ''}">
               <label class="pdf-merge-check-wrap">
                 <input type="checkbox" data-vm-chk="${v.id}" ${checked ? 'checked' : ''} />
-                <span class="pdf-merge-badge" style="background:rgba(147,51,234,0.14);color:#9333EA;">${checked ? `#${pos + 1}` : 'VID'}</span>
+                <span class="pdf-merge-badge" style="background:rgba(168,85,247,0.22);color:#D8B4FE;">${checked ? `#${pos + 1}` : 'VID'}</span>
                 <span class="pdf-merge-info">
                   <strong>${escapeHtml(v.name)}</strong>
                   <span>${escapeHtml(formatBytes(v.size))}</span>
@@ -1262,7 +1378,7 @@ export function openVideoMergeSheet({ allItems = [], parentFolderId = null, onDo
       };
 
       renderList();
-      backdrop.querySelector('#vm-cancel').addEventListener('click', close);
+      backdrop.querySelector('#vm-cancel').addEventListener('click', () => close(false));
       backdrop.querySelector('#vm-stop').addEventListener('click', () => abortCtrl?.abort());
 
       runBtn.addEventListener('click', async () => {
@@ -1272,9 +1388,8 @@ export function openVideoMergeSheet({ allItems = [], parentFolderId = null, onDo
         }
         const chosen = selected.map((id) => byId.get(id)).filter(Boolean);
         const totalBytes = chosen.reduce((sum, v) => sum + (v.size || 0), 0);
-        const cap = isIOSDevice() ? IOS_MAX_BYTES : DESKTOP_MAX_BYTES;
-        if (totalBytes > cap) {
-          showToast(L(`Tổng dung lượng (${formatBytes(totalBytes)}) vượt mức an toàn ${formatBytes(cap)}`, `Total size (${formatBytes(totalBytes)}) exceeds safe cap ${formatBytes(cap)}`), 'error');
+        if (totalBytes > WASM32_HARD_BYTES) {
+          showToast(L(`Tổng dung lượng (${formatBytes(totalBytes)}) vượt quá giới hạn bộ nhớ WASM trình duyệt (~1.5 GB)`, `Total size (${formatBytes(totalBytes)}) exceeds browser WASM memory ceiling (~1.5 GB)`), 'error');
           return;
         }
 
@@ -1307,7 +1422,9 @@ export function openVideoMergeSheet({ allItems = [], parentFolderId = null, onDo
             if (!blob) throw new Error(L(`Không đọc được ${v.name}`, `Could not read ${v.name}`));
             const ext = getExtension(v.name) || 'mp4';
             const fname = `clip_${i}.${ext}`;
-            await ffmpeg.writeFile(fname, new Uint8Array(await blob.arrayBuffer()));
+            let bytes = new Uint8Array(await blob.arrayBuffer());
+            await ffmpeg.writeFile(fname, bytes);
+            bytes = null;
             writtenFiles.push(fname);
             listLines.push(`file '${fname}'`);
           }
@@ -1318,11 +1435,16 @@ export function openVideoMergeSheet({ allItems = [], parentFolderId = null, onDo
 
           stageEl.textContent = L('Đang gộp các đoạn video…', 'Concatenating video clips…');
           const code = await ffmpeg.exec(['-f', 'concat', '-safe', '0', '-i', 'list.txt', '-c', 'copy', '-movflags', '+faststart', 'merged.mp4']);
-          writtenFiles.push('merged.mp4');
           if (abortCtrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
           if (code !== 0) {
             throw new Error(L('Các video khác độ phân giải/codec — hãy nén cùng chuẩn 720p MP4 trước khi gộp', 'Clips have mismatched codecs/resolutions — compress them to 720p MP4 first'));
           }
+
+          // Free input clips before reading merged.mp4 to minimize peak RAM!
+          for (const f of writtenFiles.splice(0)) {
+            try { await ffmpeg.deleteFile(f); } catch {}
+          }
+          writtenFiles.push('merged.mp4');
 
           const data = await ffmpeg.readFile('merged.mp4');
           const outBlob = new Blob([data.buffer ? data : new Uint8Array(data)], { type: 'video/mp4' });
@@ -1338,7 +1460,7 @@ export function openVideoMergeSheet({ allItems = [], parentFolderId = null, onDo
 
           showToast(L(`Đã gộp thành ${finalName} (${formatBytes(outBlob.size)})`, `Merged into ${finalName} (${formatBytes(outBlob.size)})`), 'success');
           if (typeof onDone === 'function') await onDone();
-          close();
+          close(false);
         } catch (err) {
           progWrap.style.display = 'none';
           if (err?.name !== 'AbortError') showToast(err?.message || 'Merge failed', 'error');
@@ -1354,6 +1476,4 @@ export function openVideoMergeSheet({ allItems = [], parentFolderId = null, onDo
           Thumbnails.setThumbQueuePaused(false);
         }
       });
-    },
-  });
 }

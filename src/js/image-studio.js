@@ -26,7 +26,14 @@ import { getLang, escapeHtml, formatBytes, splitFilename, t } from './i18n.js';
 import { Icons } from './icons.js';
 import * as Storage from './storage.js';
 import * as Thumbnails from './thumbnails.js';
+import * as Hist from './nav-history.js';
 import { showToast } from './ui.js';
+
+function imgStudioHash() {
+  const cur = (window.location.hash || '').replace(/([#&])studio=[^&]*/g, '').replace(/&$/, '');
+  if (!cur || cur === '#') return '#studio=img';
+  return `${cur}&studio=img`;
+}
 
 const L = (vi, en) => (getLang() === 'vi' ? vi : en);
 
@@ -439,7 +446,7 @@ export async function openImageStudio(item, { onSaved = null } = {}) {
   overlay.setAttribute('aria-modal', 'true');
   overlay.innerHTML = `
     <header class="ist-header">
-      <button type="button" class="ist-hbtn" id="ist-close">${Icons.close(18)}<span>${escapeHtml(t('cancel'))}</span></button>
+      <button type="button" class="ist-hbtn" id="ist-close">${Icons.chevronLeft(20)}<span>${escapeHtml(t('back'))}</span></button>
       <div class="ist-htitle">
         <strong>${escapeHtml(L('Studio Ảnh Pro', 'Image Studio Pro'))}</strong>
         <span id="ist-dims">${escapeHtml(item.name)}</span>
@@ -519,10 +526,17 @@ export async function openImageStudio(item, { onSaved = null } = {}) {
   let rawBlob = null;
   let destroyed = false;
   let rafPending = false;
+  let pushedHist = false;
 
-  const cleanup = () => {
+  try {
+    Hist.push({ fhStudio: 'img' }, imgStudioHash());
+    pushedHist = true;
+  } catch {}
+
+  const cleanup = (fromPop = false) => {
     if (destroyed) return;
     destroyed = true;
+    window.removeEventListener('popstate', onPopState);
     document.removeEventListener('keydown', onKeyDown);
     window.removeEventListener('resize', onResize);
     if (previewSrc?.canvas) {
@@ -534,14 +548,25 @@ export async function openImageStudio(item, { onSaved = null } = {}) {
     previewSrc = null;
     rawBlob = null;
     overlay.remove();
-    document.documentElement.classList.remove('studio-open');
+    if (!document.querySelector('.img-studio-overlay')) {
+      document.documentElement.classList.remove('studio-open');
+    }
     Thumbnails.setThumbQueuePaused(false);
+    if (!fromPop && pushedHist && history.state?.fhStudio === 'img') {
+      pushedHist = false;
+      history.back();
+    }
   };
+
+  const onPopState = () => {
+    if (!/studio=img/.test(window.location.hash || '')) cleanup(true);
+  };
+  window.addEventListener('popstate', onPopState);
 
   const onKeyDown = (e) => {
     if (e.key === 'Escape') {
       e.preventDefault();
-      cleanup();
+      cleanup(false);
     } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
       e.preventDefault();
       if (e.shiftKey) redo();
@@ -1156,7 +1181,7 @@ export async function openImageStudio(item, { onSaved = null } = {}) {
   }
 
   // ---- Wire Top Bar & Tab Bar ----
-  overlay.querySelector('#ist-close').addEventListener('click', cleanup);
+  overlay.querySelector('#ist-close').addEventListener('click', () => cleanup(false));
   undoBtn.addEventListener('click', undo);
   redoBtn.addEventListener('click', redo);
   quickSaveBtn.addEventListener('click', performExport);
