@@ -17,6 +17,7 @@ import { showToast, openSheet, openActionSheet, openPromptSheet, openConfirmShee
 import * as Viewer from './viewer.js';
 import * as Importer from './importer.js';
 import * as Lock from './lock.js';
+import * as AI from './ai.js';
 import * as Hist from './nav-history.js';
 import { initEdgeSwipe } from './gestures.js';
 import { mountVirtualList, destroyAllVirtualLists, VIRTUAL_THRESHOLD } from './virtual-list.js';
@@ -34,6 +35,8 @@ const state = {
   currentFolderId: null,   // null = root vault
   searchOpen: false,
   searchQuery: '',
+  aiSearch: null,          // { query, engine, ids, reasons, expandedTerms } | null
+  aiSearchBusy: false,
   tagsOpen: false,
   tagFilter: null,         // null or color tag id
   viewMode: (() => {
@@ -286,23 +289,27 @@ function sortItems(list) {
 
 function getVisibleFilesForBrowse() {
   const active = state.allItems.filter((i) => !i.trashed);
-  const q = state.searchQuery.trim().toLowerCase();
+  const q = state.searchQuery.trim();
 
-  let filtered;
   if (q) {
-    filtered = active.filter((i) => {
-      const tagNames = (i.tags || []).map((tid) => {
-        const tg = COLOR_TAGS.find((c) => c.id === tid);
-        return tg ? `${tg.vi} ${tg.en}`.toLowerCase() : '';
-      }).join(' ');
-      return i.name.toLowerCase().includes(q) || tagNames.includes(q);
-    });
-  } else if (state.tagFilter) {
-    filtered = active.filter((i) => (i.tags || []).includes(state.tagFilter));
-  } else {
-    filtered = active.filter((i) => (i.parentId ?? null) === (state.currentFolderId ?? null));
+    if (state.aiSearch && state.aiSearch.query === q) {
+      const ordered = [];
+      for (const id of state.aiSearch.ids) {
+        const it = state.itemsById.get(id);
+        if (it && !it.trashed) ordered.push(it);
+      }
+      return ordered;
+    }
+    const scored = active
+      .map((i) => ({ item: i, score: AI.scoreLocalSearch(i, q) }))
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score || (b.item.updatedAt || 0) - (a.item.updatedAt || 0));
+    return scored.map((x) => x.item);
   }
-  return sortItems(filtered);
+  if (state.tagFilter) {
+    return sortItems(active.filter((i) => (i.tags || []).includes(state.tagFilter)));
+  }
+  return sortItems(active.filter((i) => (i.parentId ?? null) === (state.currentFolderId ?? null)));
 }
 
 function countFolderChildren(folderId) {
@@ -358,6 +365,8 @@ function resetTransientUi({ clearSearch }) {
   if (clearSearch) {
     state.searchQuery = '';
     state.searchOpen = false;
+    state.aiSearch = null;
+    state.aiSearchBusy = false;
     state.tagFilter = null;
   }
 }
@@ -672,6 +681,8 @@ function renderTopNav() {
     state.searchOpen = !state.searchOpen;
     if (!state.searchOpen && state.searchQuery) {
       state.searchQuery = '';
+      state.aiSearch = null;
+      state.aiSearchBusy = false;
     }
     render();
     if (state.searchOpen) {
@@ -744,9 +755,23 @@ function renderFilesTab(container) {
       <div class="search-drawer">
         <div class="search-box">
           ${Icons.search(16)}
-          <input id="fh-search-input" class="search-input" type="search" value="${escapeHtml(state.searchQuery)}" placeholder="${escapeHtml(t('searchPlaceholder'))}" autocomplete="off" />
+          <input id="fh-search-input" class="search-input" type="search" value="${escapeHtml(state.searchQuery)}" placeholder="${escapeHtml(L('Tìm tên tệp, nội dung AI, thẻ màu (có thể không dấu)...', 'Search name, AI content, tags...'))}" autocomplete="off" />
+          <button type="button" class="search-ai-btn ${state.aiSearch ? 'active' : ''}" id="btn-ai-search" ${state.aiSearchBusy ? 'disabled' : ''} style="${state.searchQuery.trim().length >= 2 ? '' : 'display:none;'}" title="${escapeHtml(L('Tìm theo ngữ nghĩa bằng Chrome AI', 'Semantic search with Chrome AI'))}">
+            ${Icons.sparkles(13)}<span>${escapeHtml(state.aiSearchBusy ? L('Đang tìm…', 'Searching…') : 'AI')}</span>
+          </button>
           <button type="button" class="search-clear" id="btn-clear-search" aria-label="Clear" style="${state.searchQuery ? '' : 'display:none;'}">&times;</button>
         </div>
+        ${state.aiSearch && state.aiSearch.query === state.searchQuery.trim() ? `
+          <div class="ai-banner" id="ai-search-banner">
+            <span class="ai-banner-text">
+              ${Icons.sparkles(13)}
+              <span>${escapeHtml(state.aiSearch.engine === 'chrome-ai'
+                ? L(`Chrome AI tìm thấy ${state.aiSearch.ids.length} kết quả theo ngữ nghĩa`, `Chrome AI found ${state.aiSearch.ids.length} semantic matches`)
+                : L(`Tìm thông minh (không dấu & chỉ mục): ${state.aiSearch.ids.length} kết quả`, `Smart index search: ${state.aiSearch.ids.length} matches`))}</span>
+            </span>
+            <button type="button" class="ai-banner-clear" id="btn-clear-ai-search">${escapeHtml(L('Bỏ AI', 'Reset'))}</button>
+          </div>
+        ` : ''}
       </div>
     ` : ''}
 
@@ -787,17 +812,38 @@ function renderFilesTab(container) {
   // Live search without losing focus
   const searchInput = container.querySelector('#fh-search-input');
   const clearBtn = container.querySelector('#btn-clear-search');
+  const aiSearchBtn = container.querySelector('#btn-ai-search');
   searchInput?.addEventListener('input', (e) => {
     state.searchQuery = e.target.value;
+    state.aiSearch = null;
     if (clearBtn) clearBtn.style.display = state.searchQuery ? '' : 'none';
+    if (aiSearchBtn) {
+      aiSearchBtn.style.display = state.searchQuery.trim().length >= 2 ? '' : 'none';
+      aiSearchBtn.classList.remove('active');
+    }
+    container.querySelector('#ai-search-banner')?.remove();
     const r = document.getElementById('files-region');
     const updated = getVisibleFilesForBrowse();
     if (r) {
       mountItemsCollection(r, updated, currentViewKey(), { footer: true });
     }
   });
+  searchInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && state.searchQuery.trim().length >= 2) {
+      e.preventDefault();
+      runAiSemanticSearch();
+    }
+  });
+  aiSearchBtn?.addEventListener('click', () => runAiSemanticSearch());
+  container.querySelector('#btn-clear-ai-search')?.addEventListener('click', () => {
+    state.aiSearch = null;
+    render();
+    setTimeout(() => document.getElementById('fh-search-input')?.focus(), 30);
+  });
   clearBtn?.addEventListener('click', () => {
     state.searchQuery = '';
+    state.aiSearch = null;
+    state.aiSearchBusy = false;
     render();
     setTimeout(() => document.getElementById('fh-search-input')?.focus(), 30);
   });
@@ -907,6 +953,9 @@ function renderListItem(item) {
   let extraMeta = '';
   if (cat === 'video' && thumb?.duration > 0) extraMeta = `• ${Thumbnails.formatDuration(thumb.duration)}`;
   else if (cat === 'pdf' && thumb?.pageCount > 0) extraMeta = `• ${thumb.pageCount}p`;
+  const aiHint = state.searchQuery.trim()
+    ? (state.aiSearch?.reasons?.[item.id] || item.aiMeta?.summary || '')
+    : '';
   return `
     <div class="file-row ${selected ? 'selected' : ''}" data-item-id="${item.id}">
       ${state.selectMode ? `<span class="select-check ${selected ? 'checked' : ''}">${selected ? Icons.check(12) : ''}</span>` : ''}
@@ -925,6 +974,7 @@ function renderListItem(item) {
           <span>${escapeHtml(formatDate(item.updatedAt))}</span>
           ${item.tags && item.tags.length ? `<span class="tag-dots">${renderTagDots(item.tags)}</span>` : ''}
         </div>
+        ${aiHint ? `<div class="file-ai-hint">✦ ${escapeHtml(aiHint)}</div>` : ''}
       </div>
       ${!state.selectMode ? `
         <button type="button" class="row-more-btn" data-more-id="${item.id}" aria-label="Actions">
@@ -1306,6 +1356,15 @@ function renderToolsTab(container) {
     </div>
 
     <div class="tools-grid">
+      <button type="button" class="tool-card tool-card-ai" id="tool-ai">
+        <div class="tool-icon" style="background:linear-gradient(135deg,rgba(124,58,237,0.18),rgba(0,122,255,0.18));color:#6D28D9;">${Icons.sparkles(20)}</div>
+        <div class="tool-body">
+          <div class="tool-title">${escapeHtml(L('Trợ lý Chrome AI (Gemini Nano)', 'Chrome Built-in AI (Gemini Nano)'))}</div>
+          <div class="tool-desc">${escapeHtml(L('Nhận dạng tài liệu/ảnh, tự động sắp xếp thư mục & tìm kiếm ngữ nghĩa 100% trên máy', 'Recognize files & images, smart folder organize & semantic search on-device'))}</div>
+        </div>
+        ${Icons.chevronRight(16)}
+      </button>
+
       <button type="button" class="tool-card" id="tool-duplicates">
         <div class="tool-icon" style="background:rgba(255,59,48,0.11);color:#DC2626;">${Icons.layers(20)}</div>
         <div class="tool-body">
@@ -1371,6 +1430,7 @@ function renderToolsTab(container) {
     </div>
   `;
 
+  container.querySelector('#tool-ai').addEventListener('click', openAiStudioSheet);
   container.querySelector('#tool-duplicates').addEventListener('click', openDuplicateFinderSheet);
   container.querySelector('#tool-large').addEventListener('click', openLargeFilesSheet);
   container.querySelector('#tool-batch-rename').addEventListener('click', () => {
@@ -1497,7 +1557,7 @@ function renderManageTab(container) {
     <div class="info-callout">
       ${t('iosNoteHtml')}
       <div style="margin-top:6px;font-size:11.5px;opacity:0.85;">
-        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v1.4.2
+        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v1.5.0
       </div>
     </div>
   `;
@@ -1735,6 +1795,11 @@ function openItemActionSheet(item, { inViewer = false } = {}) {
     if (isImg) {
       primaryGroup.push({ label: t('actOptimizeImg'), icon: Icons.sparkles(18), onClick: () => openImageOptimizerSheet(item) });
     }
+    primaryGroup.push({
+      label: item.aiMeta?.engine === 'chrome-ai' ? L('Xem / Phân tích lại bằng AI', 'View / Re-analyze with AI') : L('Nhận dạng & tóm tắt bằng AI', 'Recognize & summarize with AI'),
+      icon: Icons.sparkles(18),
+      onClick: () => handleAnalyzeSingleFile(item),
+    });
     primaryGroup.push({ label: t('actShare'), icon: Icons.share(18), onClick: () => handleShareItems([item]) });
     primaryGroup.push({ label: t('actDownload'), icon: Icons.download(18), onClick: () => handleShareItems([item], true) });
   } else {
@@ -2309,22 +2374,514 @@ function openFolderPickerSheet(ids, mode = 'move') {
 }
 
 function openItemInfoSheet(item) {
-  const thumb = Thumbnails.getCachedThumbSync(item);
+  const latest = state.itemsById.get(item.id) || item;
+  const thumb = Thumbnails.getCachedThumbSync(latest);
+  const ai = latest.aiMeta;
+  const tagObj = ai?.suggestedTag ? COLOR_TAGS.find((c) => c.id === ai.suggestedTag) : null;
+  const aiCardHtml = latest.type === 'file' ? `
+    <div class="ai-meta-card" id="info-ai-card">
+      <div class="ai-meta-head">
+        <span class="ai-meta-title">${Icons.sparkles(15)} ${escapeHtml(L('Nhận dạng thông minh (AI)', 'Smart Recognition (AI)'))}</span>
+        ${ai ? `<span class="ai-badge ${ai.engine === 'chrome-ai' ? 'ready' : ''}">${escapeHtml(ai.engine === 'chrome-ai' ? 'Chrome AI' : L('Chỉ mục cục bộ', 'Local index'))}</span>` : ''}
+      </div>
+      ${ai ? `
+        <p class="ai-meta-summary">${escapeHtml(ai.summary)}</p>
+        <div class="ai-meta-row">
+          ${ai.category ? `<span class="ai-kw-pill cat">${escapeHtml(ai.category)}</span>` : ''}
+          ${ai.suggestedFolder ? `<span class="ai-kw-pill">${Icons.folder(11)} ${escapeHtml(ai.suggestedFolder)}</span>` : ''}
+        </div>
+        ${ai.keywords?.length ? `<div class="ai-kw-list">${ai.keywords.map((k) => `<span class="ai-kw-pill">#${escapeHtml(k)}</span>`).join('')}</div>` : ''}
+        ${ai.ocrText && ai.ocrText !== ai.summary ? `<div class="ai-ocr-box">${escapeHtml(ai.ocrText)}</div>` : ''}
+      ` : `<p class="ai-meta-empty">${escapeHtml(L('Chưa phân tích tệp này. Chạm nút bên dưới để nhận dạng nội dung, trích từ khóa và gợi ý phân loại.', 'Not analyzed yet. Tap below to recognize content, extract keywords, and suggest organization.'))}</p>`}
+      <div class="ai-meta-actions">
+        <button type="button" class="pill-btn solid" id="btn-info-ai-run">${Icons.sparkles(13)} ${escapeHtml(ai ? L('Phân tích lại', 'Re-analyze') : L('Phân tích bằng AI', 'Analyze with AI'))}</button>
+        ${tagObj && !(latest.tags || []).includes(tagObj.id) ? `<button type="button" class="pill-btn subtle" id="btn-info-ai-tag"><span class="chip-dot" style="background:${tagObj.color};"></span> ${escapeHtml(L(`Gắn thẻ "${tagObj.vi}"`, `Tag "${tagObj.en}"`))}</button>` : ''}
+      </div>
+    </div>
+  ` : '';
+
   openSheet({
     title: t('actInfo'),
     bodyHtml: `
+      ${aiCardHtml}
       <div class="meta-grid">
-        <div class="meta-box" style="grid-column:1 / -1;"><div class="meta-k">${escapeHtml(getLang() === 'vi' ? 'Tên mục' : 'Name')}</div><div class="meta-v">${escapeHtml(item.name)}</div></div>
-        <div class="meta-box"><div class="meta-k">${escapeHtml(t('sortSize'))}</div><div class="meta-v">${escapeHtml(item.type === 'folder' ? t('itemsCount', countFolderChildren(item.id)) : formatBytes(item.size))}</div></div>
-        <div class="meta-box"><div class="meta-k">${escapeHtml(getLang() === 'vi' ? 'Lưu trữ' : 'Engine')}</div><div class="meta-v">${escapeHtml((item.storageKind || 'idb').toUpperCase())}</div></div>
+        <div class="meta-box" style="grid-column:1 / -1;"><div class="meta-k">${escapeHtml(getLang() === 'vi' ? 'Tên mục' : 'Name')}</div><div class="meta-v">${escapeHtml(latest.name)}</div></div>
+        <div class="meta-box"><div class="meta-k">${escapeHtml(t('sortSize'))}</div><div class="meta-v">${escapeHtml(latest.type === 'folder' ? t('itemsCount', countFolderChildren(latest.id)) : formatBytes(latest.size))}</div></div>
+        <div class="meta-box"><div class="meta-k">${escapeHtml(getLang() === 'vi' ? 'Lưu trữ' : 'Engine')}</div><div class="meta-v">${escapeHtml((latest.storageKind || 'idb').toUpperCase())}</div></div>
         ${thumb?.width && thumb?.height ? `<div class="meta-box"><div class="meta-k">${escapeHtml(getLang() === 'vi' ? 'Kích thước' : 'Dimensions')}</div><div class="meta-v">${thumb.width} × ${thumb.height}</div></div>` : ''}
         ${thumb?.duration > 0 ? `<div class="meta-box"><div class="meta-k">${escapeHtml(getLang() === 'vi' ? 'Thời lượng' : 'Duration')}</div><div class="meta-v">${escapeHtml(Thumbnails.formatDuration(thumb.duration))}</div></div>` : ''}
         ${thumb?.pageCount > 0 ? `<div class="meta-box"><div class="meta-k">${escapeHtml(getLang() === 'vi' ? 'Số trang PDF' : 'PDF Pages')}</div><div class="meta-v">${thumb.pageCount}</div></div>` : ''}
-        <div class="meta-box"><div class="meta-k">MIME</div><div class="meta-v">${escapeHtml(item.mimeType || item.type)}</div></div>
-        <div class="meta-box"><div class="meta-k">${escapeHtml(getLang() === 'vi' ? 'Cập nhật' : 'Modified')}</div><div class="meta-v">${escapeHtml(new Date(item.updatedAt).toLocaleString())}</div></div>
-        ${item.sha256 ? `<div class="meta-box" style="grid-column:1 / -1;"><div class="meta-k">SHA-256</div><div class="meta-v mono" style="font-size:11.5px;">${escapeHtml(item.sha256)}</div></div>` : ''}
+        <div class="meta-box"><div class="meta-k">MIME</div><div class="meta-v">${escapeHtml(latest.mimeType || latest.type)}</div></div>
+        <div class="meta-box"><div class="meta-k">${escapeHtml(getLang() === 'vi' ? 'Cập nhật' : 'Modified')}</div><div class="meta-v">${escapeHtml(new Date(latest.updatedAt).toLocaleString())}</div></div>
+        ${latest.sha256 ? `<div class="meta-box" style="grid-column:1 / -1;"><div class="meta-k">SHA-256</div><div class="meta-v mono" style="font-size:11.5px;">${escapeHtml(latest.sha256)}</div></div>` : ''}
       </div>
     `,
+    onMount(backdrop, close) {
+      backdrop.querySelector('#btn-info-ai-run')?.addEventListener('click', async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        btn.textContent = L('Đang phân tích…', 'Analyzing…');
+        Thumbnails.setThumbQueuePaused(true);
+        try {
+          const meta = await AI.analyzeFile(latest);
+          await refreshData();
+          close();
+          if (meta) {
+            showToast(meta.engine === 'chrome-ai'
+              ? L('Đã nhận dạng xong bằng Chrome AI', 'Recognized with Chrome AI')
+              : L('Đã lập chỉ mục cục bộ (trình duyệt chưa bật Chrome AI)', 'Indexed locally (Chrome AI unavailable)'), 'success');
+            setTimeout(() => openItemInfoSheet(state.itemsById.get(latest.id) || latest), 260);
+          }
+        } catch (err) {
+          if (err?.name !== 'AbortError') showToast(err?.message || 'AI failed', 'error');
+          btn.disabled = false;
+        } finally {
+          Thumbnails.setThumbQueuePaused(false);
+        }
+      });
+
+      backdrop.querySelector('#btn-info-ai-tag')?.addEventListener('click', async () => {
+        if (!tagObj) return;
+        const nextTags = Array.from(new Set([...(latest.tags || []), tagObj.id]));
+        await Storage.setItemTags([latest.id], nextTags);
+        showToast(L(`Đã gắn thẻ "${tagObj.vi}"`, `Applied tag "${tagObj.en}"`), 'success');
+        close();
+        await refreshData();
+      });
+    },
+  });
+}
+
+// ==========================================================================
+// Chrome Built-in AI Flows (Semantic Search, Batch Index, Smart Organize)
+// ==========================================================================
+
+async function runAiSemanticSearch() {
+  const q = state.searchQuery.trim();
+  if (q.length < 2 || state.aiSearchBusy) return;
+  state.aiSearchBusy = true;
+  const btn = document.getElementById('btn-ai-search');
+  if (btn) {
+    btn.disabled = true;
+    const sp = btn.querySelector('span');
+    if (sp) sp.textContent = L('Đang tìm…', 'Searching…');
+  }
+  try {
+    const res = await AI.semanticSearch(q, state.allItems);
+    if (state.searchQuery.trim() === q) {
+      state.aiSearch = { query: q, ...res };
+      render();
+    }
+  } catch (err) {
+    if (err?.name !== 'AbortError') showToast(err?.message || 'AI search failed', 'error');
+  } finally {
+    state.aiSearchBusy = false;
+    const b2 = document.getElementById('btn-ai-search');
+    if (b2) b2.disabled = false;
+  }
+}
+
+async function handleAnalyzeSingleFile(item) {
+  if (!item || item.type !== 'file') return;
+  if (item.aiMeta?.engine === 'chrome-ai') {
+    openItemInfoSheet(item);
+    return;
+  }
+  showToast(L(`Đang phân tích "${item.name}"…`, `Analyzing "${item.name}"…`));
+  Thumbnails.setThumbQueuePaused(true);
+  try {
+    const meta = await AI.analyzeFile(item);
+    await refreshData();
+    if (meta) {
+      showToast(meta.engine === 'chrome-ai'
+        ? L('Đã nhận dạng bằng Chrome AI', 'Recognized with Chrome AI')
+        : L('Đã lập chỉ mục cục bộ', 'Indexed locally'), 'success');
+      openItemInfoSheet(state.itemsById.get(item.id) || item);
+    }
+  } catch (err) {
+    if (err?.name !== 'AbortError') showToast(err?.message || 'AI failed', 'error');
+  } finally {
+    Thumbnails.setThumbQueuePaused(false);
+  }
+}
+
+async function openAiStudioSheet() {
+  const activeFiles = state.allItems.filter((i) => !i.trashed && i.type === 'file');
+  const indexedCount = activeFiles.filter((i) => AI.isItemIndexed(i)).length;
+  const localIndexedCount = activeFiles.filter((i) => Boolean(i.aiMeta)).length;
+  const avail = await AI.checkAvailability();
+
+  const statusMeta = {
+    available: {
+      cls: 'ready',
+      label: avail.hasMultimodal
+        ? L('Chrome AI sẵn sàng (Văn bản + Hình ảnh)', 'Chrome AI Ready (Text + Vision)')
+        : L('Chrome AI sẵn sàng (Văn bản)', 'Chrome AI Ready (Text)'),
+      desc: L('Chạy Gemini Nano 100% ngay trên thiết bị, xử lý tuần tự 1 tệp/lần để không tốn RAM hay đứng trình duyệt.', 'Runs Gemini Nano 100% on-device, processing 1 file at a time to stay lightweight and crash-free.'),
+    },
+    downloadable: {
+      cls: 'warn',
+      label: L('Chrome AI khả dụng — cần tải mô hình', 'Chrome AI available — model download needed'),
+      desc: L('Trình duyệt hỗ trợ Gemini Nano. Chạm "Tải mô hình Gemini Nano" để Chrome tự tải về chạy ngoại tuyến.', 'Your Chrome supports Gemini Nano. Tap "Download Gemini Nano" to initialize offline AI.'),
+    },
+    downloading: {
+      cls: 'warn',
+      label: L('Chrome đang tải mô hình Gemini Nano…', 'Chrome is downloading Gemini Nano…'),
+      desc: L('Bạn có thể tiếp tục dùng ứng dụng bình thường trong lúc Chrome tải nền.', 'You can keep using the app while Chrome finishes downloading in the background.'),
+    },
+    unavailable: {
+      cls: 'off',
+      label: L('Trình duyệt này chưa bật Chrome Built-in AI', 'Chrome Built-in AI not enabled here'),
+      desc: L(
+        'Tính năng tìm kiếm không dấu, đọc chỉ mục AI đã lưu và sắp xếp thông minh cục bộ vẫn hoạt động bình thường. Để dùng Gemini Nano trên máy tính, dùng Chrome 138+ và bật Prompt API tại chrome://flags.',
+        'Diacritic-free search, cached AI metadata search, and local smart sorting still work. For Gemini Nano on desktop, use Chrome 138+ with Prompt API enabled in chrome://flags.'
+      ),
+    },
+  }[avail.state] || { cls: 'off', label: 'Unavailable', desc: '' };
+
+  let abortCtrl = null;
+  let running = false;
+
+  openSheet({
+    title: L('Trợ lý Chrome AI', 'Chrome AI Assistant'),
+    bodyHtml: `
+      <div class="ai-status-card">
+        <div class="ai-status-top">
+          <span class="ai-badge ${statusMeta.cls}">${escapeHtml(statusMeta.label)}</span>
+          <span class="ai-count">${escapeHtml(L(`${indexedCount}/${activeFiles.length} tệp Chrome AI`, `${indexedCount}/${activeFiles.length} Chrome AI`))}</span>
+        </div>
+        <p class="ai-status-desc">${escapeHtml(statusMeta.desc)}</p>
+        ${localIndexedCount > indexedCount ? `<div class="ai-status-sub">${escapeHtml(L(`+ ${localIndexedCount - indexedCount} tệp đã lập chỉ mục cục bộ`, `+ ${localIndexedCount - indexedCount} locally indexed`))}</div>` : ''}
+      </div>
+
+      <div id="ai-progress-wrap" class="ai-progress-wrap" style="display:none;">
+        <div class="ai-progress-head">
+          <span id="ai-progress-label">…</span>
+          <button type="button" class="pill-btn danger" id="btn-ai-stop" style="height:26px;font-size:11.5px;">${escapeHtml(L('Dừng', 'Stop'))}</button>
+        </div>
+        <div class="ai-progress-track"><div class="ai-progress-fill" id="ai-progress-fill" style="width:0%;"></div></div>
+        <div class="ai-progress-file" id="ai-progress-file"></div>
+      </div>
+
+      <div class="ios-card">
+        ${avail.state === 'downloadable' ? `
+          <button type="button" class="setting-row" id="ai-act-download">
+            <div class="setting-left">
+              <div class="setting-icon" style="background:rgba(124,58,237,0.14);color:#7C3AED;">${Icons.download(17)}</div>
+              <div>
+                <div class="setting-title">${escapeHtml(L('Tải mô hình Gemini Nano', 'Download Gemini Nano model'))}</div>
+                <div class="setting-sub">${escapeHtml(L('Tải 1 lần vào Chrome để dùng ngoại tuyến', 'One-time download into Chrome for offline use'))}</div>
+              </div>
+            </div>
+            <div class="setting-right">${Icons.chevronRight(15)}</div>
+          </button>
+        ` : ''}
+
+        <button type="button" class="setting-row" id="ai-act-index">
+          <div class="setting-left">
+            <div class="setting-icon" style="background:rgba(124,58,237,0.14);color:#6D28D9;">${Icons.sparkles(17)}</div>
+            <div>
+              <div class="setting-title">${escapeHtml(L('Nhận dạng & lập chỉ mục tài liệu', 'Recognize & index files'))}</div>
+              <div class="setting-sub">${escapeHtml(L('Xử lý tối đa 25 tệp/đợt (ảnh ≤ 512px, PDF ≤ 3 trang) để tránh quá tải', 'Safe batch of up to 25 files (images ≤ 512px, PDF ≤ 3 pages)'))}</div>
+            </div>
+          </div>
+          <div class="setting-right">${Icons.chevronRight(15)}</div>
+        </button>
+
+        <button type="button" class="setting-row" id="ai-act-organize">
+          <div class="setting-left">
+            <div class="setting-icon" style="background:rgba(0,122,255,0.12);color:#007AFF;">${Icons.folder(17)}</div>
+            <div>
+              <div class="setting-title">${escapeHtml(L('Tự động sắp xếp thư mục', 'Smart organize folder'))}</div>
+              <div class="setting-sub">${escapeHtml(L('Gợi ý nhóm thư mục thông minh và cho xem trước trước khi di chuyển', 'Preview suggested folder groups before moving any file'))}</div>
+            </div>
+          </div>
+          <div class="setting-right">${Icons.chevronRight(15)}</div>
+        </button>
+
+        ${localIndexedCount > 0 ? `
+          <button type="button" class="setting-row" id="ai-act-clear">
+            <div class="setting-left">
+              <div class="setting-icon" style="background:rgba(255,59,48,0.11);color:#DC2626;">${Icons.trash(17)}</div>
+              <div>
+                <div class="setting-title" style="color:var(--danger);">${escapeHtml(L('Xóa bộ nhớ chỉ mục AI', 'Clear AI index cache'))}</div>
+                <div class="setting-sub">${escapeHtml(L('Chỉ xóa tóm tắt/từ khóa AI, không đụng tới tệp gốc', 'Removes AI summaries/keywords only; files are untouched'))}</div>
+              </div>
+            </div>
+            <div class="setting-right">${Icons.chevronRight(15)}</div>
+          </button>
+        ` : ''}
+      </div>
+
+      <div class="info-callout">
+        ${escapeHtml(L(
+          'Cơ chế chống crash: chạy tuần tự 1 tệp/lần, tự giải phóng bộ nhớ GPU khi rời tab hoặc sau 45 giây nhàn rỗi, thu nhỏ ảnh ≤ 512px và chỉ đọc phần đầu tài liệu lớn.',
+          'Crash protection: serial 1-file queue, auto-frees GPU memory on tab hide or 45s idle, downscales images ≤ 512px, and caps large document reads.'
+        ))}
+      </div>
+    `,
+    onClose() {
+      if (abortCtrl) abortCtrl.abort();
+      Thumbnails.setThumbQueuePaused(false);
+    },
+    onMount(backdrop, close) {
+      const progWrap = backdrop.querySelector('#ai-progress-wrap');
+      const progLabel = backdrop.querySelector('#ai-progress-label');
+      const progFill = backdrop.querySelector('#ai-progress-fill');
+      const progFile = backdrop.querySelector('#ai-progress-file');
+      const stopBtn = backdrop.querySelector('#btn-ai-stop');
+
+      const setButtonsDisabled = (v) => {
+        backdrop.querySelectorAll('.setting-row').forEach((b) => { b.disabled = v; });
+      };
+
+      stopBtn?.addEventListener('click', () => {
+        if (abortCtrl) abortCtrl.abort();
+      });
+
+      backdrop.querySelector('#ai-act-download')?.addEventListener('click', async () => {
+        if (running) return;
+        running = true;
+        abortCtrl = new AbortController();
+        setButtonsDisabled(true);
+        progWrap.style.display = '';
+        progLabel.textContent = L('Đang tải Gemini Nano…', 'Downloading Gemini Nano…');
+        progFill.style.width = '5%';
+        progFile.textContent = L('Chrome đang tải và khởi tạo mô hình trên máy…', 'Chrome is downloading and preparing the on-device model…');
+        try {
+          await AI.prepareModel({
+            signal: abortCtrl.signal,
+            onProgress: (pct) => {
+              progFill.style.width = `${Math.max(5, pct)}%`;
+              progLabel.textContent = L(`Đang tải Gemini Nano (${pct}%)`, `Downloading Gemini Nano (${pct}%)`);
+            },
+          });
+          showToast(L('Gemini Nano đã sẵn sàng!', 'Gemini Nano is ready!'), 'success');
+          close();
+          setTimeout(() => openAiStudioSheet(), 320);
+        } catch (err) {
+          if (err?.name !== 'AbortError') {
+            showToast(err?.message || L('Không tải được mô hình AI', 'Failed to download AI model'), 'error');
+          }
+          progWrap.style.display = 'none';
+          setButtonsDisabled(false);
+        } finally {
+          running = false;
+          abortCtrl = null;
+        }
+      });
+
+      backdrop.querySelector('#ai-act-index')?.addEventListener('click', async () => {
+        if (running) return;
+        const targets = state.allItems.filter((i) => !i.trashed && i.type === 'file' && !AI.isItemIndexed(i));
+        if (targets.length === 0) {
+          showToast(L('Tất cả tệp đều đã được nhận dạng mới nhất!', 'All files are already up to date!'), 'success');
+          return;
+        }
+        running = true;
+        abortCtrl = new AbortController();
+        setButtonsDisabled(true);
+        Thumbnails.setThumbQueuePaused(true);
+        progWrap.style.display = '';
+        progFill.style.width = '2%';
+        progLabel.textContent = L('Đang chuẩn bị…', 'Preparing…');
+
+        try {
+          const res = await AI.analyzeBatch(state.allItems, {
+            maxItems: 25,
+            onlyUnindexed: true,
+            signal: abortCtrl.signal,
+            onDownloadProgress: (pct) => {
+              progLabel.textContent = L(`Đang tải mô hình AI (${pct}%)`, `Downloading AI model (${pct}%)`);
+              progFill.style.width = `${Math.max(5, pct)}%`;
+            },
+            onProgress: ({ done, total, currentName }) => {
+              const pct = total > 0 ? Math.round((done / total) * 100) : 100;
+              progLabel.textContent = L(`Đang nhận dạng ${done}/${total} tệp…`, `Analyzing ${done}/${total} files…`);
+              progFill.style.width = `${Math.max(4, pct)}%`;
+              progFile.textContent = currentName || '';
+            },
+          });
+          await refreshData();
+          if (res.cancelled) {
+            showToast(L(`Đã dừng sau khi xử lý ${res.done} tệp`, `Stopped after ${res.done} file(s)`));
+          } else {
+            const extra = res.remaining > 0 ? L(` (còn ${res.remaining} tệp cho đợt sau)`, ` (${res.remaining} remaining for next batch)`) : '';
+            showToast(L(`Đã nhận dạng ${res.done} tệp${extra}`, `Indexed ${res.done} file(s)${extra}`), 'success');
+          }
+          close();
+        } catch (err) {
+          if (err?.name !== 'AbortError') showToast(err?.message || 'Batch AI failed', 'error');
+        } finally {
+          running = false;
+          abortCtrl = null;
+          Thumbnails.setThumbQueuePaused(false);
+        }
+      });
+
+      backdrop.querySelector('#ai-act-organize')?.addEventListener('click', () => {
+        if (running) return;
+        close();
+        setTimeout(() => openSmartOrganizeSheet(), 280);
+      });
+
+      backdrop.querySelector('#ai-act-clear')?.addEventListener('click', async () => {
+        if (running) return;
+        const ok = await openConfirmSheet({
+          title: L('Xóa chỉ mục AI?', 'Clear AI index?'),
+          message: L('Tóm tắt và từ khóa AI sẽ bị xóa. Các tệp gốc của bạn hoàn toàn không bị ảnh hưởng.', 'AI summaries and keywords will be removed. Your files remain untouched.'),
+          confirmText: t('confirm'),
+          danger: true,
+        });
+        if (!ok) return;
+        AI.releaseResources();
+        const cleared = await Storage.clearAllAiMeta();
+        state.aiSearch = null;
+        await refreshData();
+        showToast(L(`Đã xóa chỉ mục AI của ${cleared} tệp`, `Cleared AI index for ${cleared} file(s)`), 'success');
+        close();
+      });
+    },
+  });
+}
+
+async function openSmartOrganizeSheet() {
+  const folderId = state.currentFolderId ?? null;
+  const folderNode = folderId ? state.itemsById.get(folderId) : null;
+  const scopeName = folderNode?.name || t('rootName');
+  const scopeFiles = state.allItems.filter((i) => !i.trashed && i.type === 'file' && (i.parentId ?? null) === folderId);
+  const existingFolders = state.allItems.filter((i) => !i.trashed && i.type === 'folder' && (i.parentId ?? null) === folderId);
+
+  if (scopeFiles.length === 0) {
+    showToast(L(`Không có tệp rời nào trong "${scopeName}" để sắp xếp`, `No loose files in "${scopeName}" to organize`));
+    return;
+  }
+
+  let abortCtrl = new AbortController();
+
+  openSheet({
+    title: L(`Sắp xếp thông minh: ${scopeName}`, `Smart Organize: ${scopeName}`),
+    bodyHtml: `
+      <div id="org-stage">
+        <div class="ai-progress-wrap">
+          <div class="ai-progress-head">
+            <span id="org-status">${escapeHtml(L(`Đang phân tích ${Math.min(scopeFiles.length, 60)} tệp…`, `Analyzing ${Math.min(scopeFiles.length, 60)} files…`))}</span>
+          </div>
+          <div class="ai-progress-track"><div class="ai-progress-fill indeterminate"></div></div>
+        </div>
+      </div>
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-secondary" id="org-cancel">${escapeHtml(t('cancel'))}</button>
+      <button type="button" class="btn btn-primary" id="org-apply" disabled>${Icons.sparkles(15)} ${escapeHtml(L('Áp dụng sắp xếp', 'Apply organization'))}</button>
+    `,
+    onClose() {
+      abortCtrl?.abort();
+    },
+    async onMount(backdrop, close) {
+      const stage = backdrop.querySelector('#org-stage');
+      const applyBtn = backdrop.querySelector('#org-apply');
+      backdrop.querySelector('#org-cancel')?.addEventListener('click', () => {
+        abortCtrl?.abort();
+        close();
+      });
+
+      let plan;
+      try {
+        plan = await AI.planSmartOrganize(scopeFiles, existingFolders, {
+          signal: abortCtrl.signal,
+          onDownloadProgress: (pct) => {
+            const st = backdrop.querySelector('#org-status');
+            if (st) st.textContent = L(`Đang tải Gemini Nano (${pct}%)…`, `Downloading Gemini Nano (${pct}%)…`);
+          },
+        });
+      } catch (err) {
+        if (err?.name !== 'AbortError') {
+          showToast(err?.message || 'Organize failed', 'error');
+          close();
+        }
+        return;
+      }
+
+      if (!backdrop.isConnected) return;
+      if (!plan.groups.length) {
+        stage.innerHTML = `<p class="ai-meta-empty">${escapeHtml(L('Chưa tìm thấy nhóm phù hợp để sắp xếp.', 'No suitable folder groups found.'))}</p>`;
+        return;
+      }
+
+      stage.innerHTML = `
+        <div class="ai-status-card" style="margin-bottom:12px;">
+          <div class="ai-status-top">
+            <span class="ai-badge ${plan.engine === 'chrome-ai' ? 'ready' : ''}">${escapeHtml(plan.engine === 'chrome-ai' ? 'Chrome AI (Gemini Nano)' : L('Phân loại thông minh cục bộ', 'Smart Local Classifier'))}</span>
+            <span class="ai-count">${escapeHtml(L(`${plan.groups.length} thư mục đề xuất`, `${plan.groups.length} folders`))}</span>
+          </div>
+          <p class="ai-status-desc">${escapeHtml(L('Chọn các nhóm muốn tạo/gộp. Các thư mục trùng tên sẵn có sẽ được tự động tái sử dụng.', 'Select the groups to apply. Existing folders with matching names will be reused.'))}</p>
+        </div>
+        <div class="ai-org-list">
+          ${plan.groups.map((g, idx) => `
+            <label class="ai-org-group">
+              <div class="ai-org-head">
+                <input type="checkbox" class="ai-org-check" data-grp-idx="${idx}" checked />
+                <span class="ai-org-folder">${Icons.folder(16)} <strong>${escapeHtml(g.folderName)}</strong></span>
+                <span class="ai-org-badge">${escapeHtml(t('itemsCount', g.items.length))}</span>
+              </div>
+              ${g.reason ? `<div class="ai-org-reason">${escapeHtml(g.reason)}</div>` : ''}
+              <div class="ai-org-files">${g.items.slice(0, 4).map((f) => escapeHtml(f.name)).join(' · ')}${g.items.length > 4 ? ` +${g.items.length - 4}` : ''}</div>
+            </label>
+          `).join('')}
+        </div>
+        <label class="ai-org-tag-opt">
+          <input type="checkbox" id="org-apply-tags" checked />
+          <span>${escapeHtml(L('Đồng thời gắn thẻ màu do AI gợi ý (nếu tệp chưa có thẻ)', 'Also apply AI-suggested color tags (for untagged files)'))}</span>
+        </label>
+      `;
+
+      applyBtn.disabled = false;
+      applyBtn.addEventListener('click', async () => {
+        applyBtn.disabled = true;
+        const selectedIndices = Array.from(backdrop.querySelectorAll('.ai-org-check:checked')).map((el) => Number(el.dataset.grpIdx));
+        if (selectedIndices.length === 0) {
+          showToast(L('Hãy chọn ít nhất 1 nhóm để sắp xếp', 'Select at least one group'));
+          applyBtn.disabled = false;
+          return;
+        }
+        const applyTags = Boolean(backdrop.querySelector('#org-apply-tags')?.checked);
+        let movedTotal = 0;
+        let foldersCreated = 0;
+
+        try {
+          const currentFolders = [...existingFolders];
+          for (const idx of selectedIndices) {
+            const g = plan.groups[idx];
+            if (!g || !g.items.length) continue;
+            let dest = currentFolders.find((f) => AI.normalizeVi(f.name) === AI.normalizeVi(g.folderName));
+            if (!dest) {
+              dest = await Storage.createFolder(g.folderName, folderId);
+              currentFolders.push(dest);
+              foldersCreated += 1;
+            }
+            const ids = g.items.map((f) => f.id);
+            movedTotal += await Storage.moveItems(ids, dest.id);
+            if (applyTags) {
+              for (const f of g.items) {
+                if ((!f.tags || f.tags.length === 0) && f.aiMeta?.suggestedTag) {
+                  await Storage.setItemTags([f.id], [f.aiMeta.suggestedTag]);
+                }
+              }
+            }
+          }
+          await refreshData();
+          close();
+          showToast(
+            L(`Đã sắp xếp ${movedTotal} tệp${foldersCreated ? ` vào ${foldersCreated} thư mục mới` : ''}`, `Organized ${movedTotal} file(s)${foldersCreated ? ` into ${foldersCreated} new folder(s)` : ''}`),
+            'success'
+          );
+        } catch (err) {
+          showToast(err?.message || 'Organize failed', 'error');
+          applyBtn.disabled = false;
+        }
+      });
+    },
   });
 }
 
@@ -2491,7 +3048,7 @@ async function boot() {
     });
   } catch (_) {}
   // Show the lock screen before any file name is rendered
-  Lock.initLock({ onUnlock: () => render() });
+  Lock.initLock({ onUnlock: () => render(), onLock: () => AI.releaseResources() });
   await Storage.initStorage();
   setupInputsAndDrop();
   setupViewer();

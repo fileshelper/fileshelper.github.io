@@ -35,6 +35,7 @@ let locked = false;
 let lockRoot = null;
 let hiddenAt = 0;
 let onUnlockCallback = null;
+let onLockCallback = null;
 let bioAvailablePromise = null;
 let nativeInteractionUntil = 0;
 let nativeClearTimer = null;
@@ -583,6 +584,9 @@ export function lockNow({ keepShield = false } = {}) {
   saveSession(null);
   pauseMedia();
   closeSheet();
+  if (typeof onLockCallback === 'function') {
+    try { onLockCallback(); } catch {}
+  }
   document.documentElement.classList.add('app-locked');
   if (keepShield || document.visibilityState === 'hidden') {
     // Keep the zero-latency pre-mounted privacy shield up while backgrounded;
@@ -647,8 +651,9 @@ function handleReturnToApp() {
 /**
  * Call as early as possible at boot (before rendering file names).
  */
-export function initLock({ onUnlock = null } = {}) {
+export function initLock({ onUnlock = null, onLock = null } = {}) {
   onUnlockCallback = onUnlock;
+  onLockCallback = onLock;
 
   const cfg = loadConfig();
   if (cfg) {

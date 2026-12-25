@@ -758,6 +758,34 @@ export async function setItemTags(ids, tags) {
   }
 }
 
+/**
+ * Store on-device AI recognition metadata (summary, keywords, category, OCR,
+ * suggested folder/tag) WITHOUT mutating `updatedAt` so file date sorting and
+ * cached thumbnails stay intact.
+ */
+export async function updateItemAiMeta(id, aiMeta) {
+  const item = await getItem(id);
+  if (!item) return null;
+  if (aiMeta) {
+    item.aiMeta = aiMeta;
+  } else {
+    delete item.aiMeta;
+  }
+  return putItem(item);
+}
+
+export async function clearAllAiMeta() {
+  const all = await getAllItems();
+  let count = 0;
+  for (const item of all) {
+    if (!item.aiMeta) continue;
+    delete item.aiMeta;
+    await putItem(item);
+    count++;
+  }
+  return count;
+}
+
 function collectDescendants(all, rootIds) {
   const set = new Set(rootIds);
   let changed = true;

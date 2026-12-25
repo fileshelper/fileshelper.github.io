@@ -1,6 +1,6 @@
 {
   "name": "fileshelper",
-  "version": "1.4.2",
+  "version": "1.5.0",
   "private": true,
   "description": "FilesHelper — offline-first file manager PWA for iPhone",
   "type": "module",
