@@ -134,13 +134,63 @@ export function buildCompressArgs(inName, outName, {
   return args;
 }
 
+function toEvenPx(n, min = 16) {
+  const v = Math.max(min, Math.round(Number(n) || 0));
+  return v % 2 === 0 ? v : v - 1;
+}
+
+export function clampVideoCropRect(crop, aspectRatio = null, videoRatio = 16 / 9) {
+  let x = Math.max(0, Math.min(0.9, Number(crop?.x) || 0));
+  let y = Math.max(0, Math.min(0.9, Number(crop?.y) || 0));
+  let w = Math.max(0.1, Math.min(1 - x, Number(crop?.w) || 1));
+  let h = Math.max(0.1, Math.min(1 - y, Number(crop?.h) || 1));
+
+  if (aspectRatio && Number.isFinite(aspectRatio) && aspectRatio > 0 && videoRatio > 0) {
+    const targetNorm = aspectRatio / videoRatio;
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    if (w / h > targetNorm) w = h * targetNorm;
+    else h = w / targetNorm;
+    if (w > 1) { w = 1; h = w / targetNorm; }
+    if (h > 1) { h = 1; w = h * targetNorm; }
+    x = Math.max(0, Math.min(1 - w, cx - w / 2));
+    y = Math.max(0, Math.min(1 - h, cy - h / 2));
+  }
+
+  return {
+    x: Number(x.toFixed(4)),
+    y: Number(y.toFixed(4)),
+    w: Number(w.toFixed(4)),
+    h: Number(h.toFixed(4)),
+  };
+}
+
 export function buildTransformArgs(inName, outName, {
-  rotate = 'none', // none | cw90 | ccw90 | 180
+  cropRect = null,   // normalized { x, y, w, h } in [0..1]
+  rotate = 'none',   // none | cw90 | ccw90 | 180
   flipH = false,
   flipV = false,
-  aspect = 'none', // none | 16:9 | 9:16 | 1:1 | 4:3
+  aspect = 'none',   // fallback center crop if cropRect is not provided
+  resizeWidth = 0,   // target output width in px (0 = auto/original)
+  resizeHeight = 0,  // target output height in px (0 = auto/original)
 } = {}) {
   const vf = [];
+
+  // 1. Visual custom pixel crop first (matches interactive box drawn on video)
+  const hasCustomCrop = cropRect && (
+    (cropRect.x || 0) > 0.005 ||
+    (cropRect.y || 0) > 0.005 ||
+    (cropRect.w || 1) < 0.995 ||
+    (cropRect.h || 1) < 0.995
+  );
+  if (hasCustomCrop) {
+    const c = clampVideoCropRect(cropRect);
+    vf.push(
+      `crop='max(16,trunc(iw*${c.w}/2)*2)':'max(16,trunc(ih*${c.h}/2)*2)':'trunc(iw*${c.x}/2)*2':'trunc(ih*${c.y}/2)*2'`
+    );
+  }
+
+  // 2. Rotate & Flip
   if (rotate === 'cw90') vf.push('transpose=1');
   else if (rotate === 'ccw90') vf.push('transpose=2');
   else if (rotate === '180') vf.push('transpose=1,transpose=1');
@@ -148,14 +198,30 @@ export function buildTransformArgs(inName, outName, {
   if (flipH) vf.push('hflip');
   if (flipV) vf.push('vflip');
 
-  const aspectMap = {
-    '16:9': "crop='min(iw,ih*16/9)':'min(ih,iw*9/16)'",
-    '9:16': "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)'",
-    '1:1':  "crop='min(iw,ih)':'min(iw,ih)'",
-    '4:3':  "crop='min(iw,ih*4/3)':'min(ih,iw*3/4)'",
-  };
-  if (aspectMap[aspect]) vf.push(aspectMap[aspect]);
-  vf.push('scale=trunc(iw/2)*2:trunc(ih/2)*2');
+  // Fallback center aspect crop when no interactive cropRect was given
+  if (!hasCustomCrop && aspect && aspect !== 'none') {
+    const aspectMap = {
+      '16:9': "crop='min(iw,ih*16/9)':'min(ih,iw*9/16)'",
+      '9:16': "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)'",
+      '1:1':  "crop='min(iw,ih)':'min(iw,ih)'",
+      '4:3':  "crop='min(iw,ih*4/3)':'min(ih,iw*3/4)'",
+      '3:4':  "crop='min(iw,ih*3/4)':'min(ih,iw*4/3)'",
+    };
+    if (aspectMap[aspect]) vf.push(aspectMap[aspect]);
+  }
+
+  // 3. Exact or Proportional Resize (guaranteed even pixels for H.264)
+  const rw = Number(resizeWidth) || 0;
+  const rh = Number(resizeHeight) || 0;
+  if (rw > 0 && rh > 0) {
+    vf.push(`scale=${toEvenPx(rw)}:${toEvenPx(rh)}`);
+  } else if (rw > 0) {
+    vf.push(`scale=${toEvenPx(rw)}:-2`);
+  } else if (rh > 0) {
+    vf.push(`scale=-2:${toEvenPx(rh)}`);
+  } else {
+    vf.push('scale=trunc(iw/2)*2:trunc(ih/2)*2');
+  }
 
   return [
     '-i', inName,
@@ -377,7 +443,20 @@ export function openMediaToolsSheet(item, { onDone = null } = {}) {
     title: L('Studio Video Pro (FFmpeg)', 'Video Studio Pro (FFmpeg)'),
     bodyHtml: `
       <div class="media-preview-head">
-        <video id="mt-video" class="media-mini-video" playsinline webkit-playsinline controls preload="metadata"></video>
+        <div class="vs-video-stage" id="mt-video-stage">
+          <video id="mt-video" class="media-mini-video" playsinline webkit-playsinline controls preload="metadata"></video>
+          <div class="vs-crop-overlay" id="mt-crop-overlay" hidden>
+            <div class="ist-crop-box" id="mt-crop-box">
+              <div class="ist-crop-grid">
+                <span></span><span></span><span></span><span></span>
+              </div>
+              <button type="button" class="ist-crop-handle nw" data-vhandle="nw" aria-label="NW"></button>
+              <button type="button" class="ist-crop-handle ne" data-vhandle="ne" aria-label="NE"></button>
+              <button type="button" class="ist-crop-handle sw" data-vhandle="sw" aria-label="SW"></button>
+              <button type="button" class="ist-crop-handle se" data-vhandle="se" aria-label="SE"></button>
+            </div>
+          </div>
+        </div>
         <div class="media-file-meta">
           <strong>${escapeHtml(item.name)}</strong>
           <span id="mt-meta-sub">${escapeHtml(formatBytes(item.size))}${durationSec ? ` • ${formatSec(durationSec)}` : ''}</span>
@@ -386,14 +465,14 @@ export function openMediaToolsSheet(item, { onDone = null } = {}) {
 
       ${isLargeIos ? `
         <div class="info-callout" style="margin-bottom:10px;">
-          ${escapeHtml(L('Video lớn trên iOS — chế độ Cắt nhanh (-c copy), Tách M4A và Chụp khung hình an toàn RAM nhất; nén lại nên dùng cho đoạn ngắn.', 'Large video on iOS — Fast Trim (-c copy), M4A copy, and Frame Grab are safest; re-encoding works best on shorter clips.'))}
+          ${escapeHtml(L('Video lớn trên iOS — chế độ Cắt nhanh (-c copy), Tách M4A và Chụp khung hình an toàn RAM nhất; nén/crop lại nên dùng cho đoạn ngắn.', 'Large video on iOS — Fast Trim (-c copy), M4A copy, and Frame Grab are safest; re-encoding/cropping works best on shorter clips.'))}
         </div>
       ` : ''}
 
       <div class="vs-tab-strip" role="tablist">
         <button type="button" class="vs-tab active" data-mt-mode="trim">${escapeHtml(L('Cắt & Tốc độ', 'Trim & Speed'))}</button>
-        <button type="button" class="vs-tab" data-mt-mode="compress">${escapeHtml(L('Nén & Đổi cỡ', 'Compress'))}</button>
-        <button type="button" class="vs-tab" data-mt-mode="transform">${escapeHtml(L('Xoay & Khung', 'Rotate/Crop'))}</button>
+        <button type="button" class="vs-tab" data-mt-mode="transform">${escapeHtml(L('Crop & Đổi cỡ', 'Crop & Resize'))}</button>
+        <button type="button" class="vs-tab" data-mt-mode="compress">${escapeHtml(L('Nén & Định dạng', 'Compress'))}</button>
         <button type="button" class="vs-tab" data-mt-mode="gif">${escapeHtml(L('GIF & Chụp ảnh', 'GIF & Frame'))}</button>
         <button type="button" class="vs-tab" data-mt-mode="audio">${escapeHtml(L('Âm thanh', 'Audio'))}</button>
       </div>
@@ -478,38 +557,66 @@ export function openMediaToolsSheet(item, { onDone = null } = {}) {
         </label>
       </div>
 
-      <!-- TAB 3: Rotate, Flip & Aspect Crop -->
+      <!-- TAB 2: Interactive Visual Crop, Custom Resize, Rotate & Flip -->
       <div id="mt-panel-transform" style="display:none;">
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-          <div class="form-group">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+          <span style="font-size:12px;font-weight:700;color:var(--text-secondary);">${escapeHtml(L('Kéo khung trực tiếp trên video để Crop', 'Drag the box on the video to Crop'))}</span>
+          <button type="button" class="mini-btn" id="mt-crop-reset">${escapeHtml(L('Đặt lại khung', 'Reset Crop'))}</button>
+        </div>
+        <div class="vs-chip-row" style="margin-bottom:6px;">
+          <button type="button" class="vs-chip active" data-vaspect="free">${escapeHtml(L('Tự do', 'Free'))}</button>
+          <button type="button" class="vs-chip" data-vaspect="16:9">16:9</button>
+          <button type="button" class="vs-chip" data-vaspect="9:16">9:16</button>
+          <button type="button" class="vs-chip" data-vaspect="1:1">1:1</button>
+          <button type="button" class="vs-chip" data-vaspect="4:3">4:3</button>
+          <button type="button" class="vs-chip" data-vaspect="3:4">3:4</button>
+        </div>
+        <div class="vs-crop-readout" id="mt-crop-readout">${escapeHtml(L('Vùng crop: Toàn khung hình gốc', 'Crop area: Full original frame'))}</div>
+
+        <div style="font-size:12px;font-weight:700;color:var(--text-secondary);margin:10px 0 6px;">${escapeHtml(L('Đổi kích thước đầu ra (Resize)', 'Output Size (Resize)'))}</div>
+        <div class="vs-chip-row" style="margin-bottom:8px;">
+          <button type="button" class="vs-chip active" data-vresize="orig">${escapeHtml(L('Giữ nguyên', 'Original'))}</button>
+          <button type="button" class="vs-chip" data-vresize="1080">1080p</button>
+          <button type="button" class="vs-chip" data-vresize="720">720p</button>
+          <button type="button" class="vs-chip" data-vresize="480">480p</button>
+          <button type="button" class="vs-chip" data-vresize="360">360p</button>
+          <button type="button" class="vs-chip" data-vresize="custom">${escapeHtml(L('Tùy chỉnh W×H', 'Custom W×H'))}</button>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:6px;">
+          <div class="form-group" style="margin:0;">
+            <label class="form-label" for="mt-res-w">${escapeHtml(L('Rộng (Width px)', 'Width (px)'))}</label>
+            <input id="mt-res-w" type="number" min="64" max="3840" step="2" class="form-input" placeholder="${escapeHtml(L('Tự động', 'Auto'))}" />
+          </div>
+          <div class="form-group" style="margin:0;">
+            <label class="form-label" for="mt-res-h">${escapeHtml(L('Cao (Height px)', 'Height (px)'))}</label>
+            <input id="mt-res-h" type="number" min="64" max="3840" step="2" class="form-input" placeholder="${escapeHtml(L('Tự động', 'Auto'))}" />
+          </div>
+        </div>
+        <label class="ai-org-tag-opt" style="margin:4px 0 10px;">
+          <input type="checkbox" id="mt-res-lock" checked />
+          <span>${escapeHtml(L('Giữ đúng tỷ lệ khung hình khi nhập Rộng / Cao', 'Lock aspect ratio when typing Width / Height'))}</span>
+        </label>
+
+        <div style="display:grid;grid-template-columns:1fr auto;gap:10px;align-items:center;">
+          <div class="form-group" style="margin:0;">
             <label class="form-label" for="mt-rot">${escapeHtml(L('Xoay video', 'Rotate'))}</label>
-            <select id="mt-rot" class="form-input">
+            <select id="mt-rot" class="form-input" style="height:36px;">
               <option value="none" selected>${escapeHtml(L('Không xoay', 'None'))}</option>
               <option value="cw90">${escapeHtml(L('Xoay 90° phải', 'Rotate 90° CW'))}</option>
               <option value="ccw90">${escapeHtml(L('Xoay 90° trái', 'Rotate 90° CCW'))}</option>
               <option value="180">${escapeHtml(L('Xoay 180°', 'Rotate 180°'))}</option>
             </select>
           </div>
-          <div class="form-group">
-            <label class="form-label" for="mt-aspect">${escapeHtml(L('Cắt tỷ lệ khung hình', 'Aspect Crop'))}</label>
-            <select id="mt-aspect" class="form-input">
-              <option value="none" selected>${escapeHtml(L('Giữ nguyên tỷ lệ', 'Keep Aspect'))}</option>
-              <option value="16:9">16:9 (YouTube / Ngang)</option>
-              <option value="9:16">9:16 (Reels / TikTok / Shorts)</option>
-              <option value="1:1">1:1 (${escapeHtml(L('Vuông', 'Square'))})</option>
-              <option value="4:3">4:3</option>
-            </select>
+          <div style="display:flex;flex-direction:column;gap:4px;padding-top:18px;">
+            <label class="ai-org-tag-opt" style="margin:0;">
+              <input type="checkbox" id="mt-fliph" />
+              <span>${escapeHtml(L('Lật ngang', 'Flip H'))}</span>
+            </label>
+            <label class="ai-org-tag-opt" style="margin:0;">
+              <input type="checkbox" id="mt-flipv" />
+              <span>${escapeHtml(L('Lật dọc', 'Flip V'))}</span>
+            </label>
           </div>
-        </div>
-        <div style="display:flex;gap:14px;flex-wrap:wrap;">
-          <label class="ai-org-tag-opt" style="margin:0;">
-            <input type="checkbox" id="mt-fliph" />
-            <span>${escapeHtml(L('Lật ngang (Gương)', 'Flip Horizontal'))}</span>
-          </label>
-          <label class="ai-org-tag-opt" style="margin:0;">
-            <input type="checkbox" id="mt-flipv" />
-            <span>${escapeHtml(L('Lật dọc', 'Flip Vertical'))}</span>
-          </label>
         </div>
       </div>
 
@@ -616,7 +723,191 @@ export function openMediaToolsSheet(item, { onDone = null } = {}) {
     },
     async onMount(backdrop, close) {
       const videoEl = backdrop.querySelector('#mt-video');
+      const videoStageEl = backdrop.querySelector('#mt-video-stage');
+      const cropOverlayEl = backdrop.querySelector('#mt-crop-overlay');
+      const cropBoxEl = backdrop.querySelector('#mt-crop-box');
+      const cropReadoutEl = backdrop.querySelector('#mt-crop-readout');
+      const resWInput = backdrop.querySelector('#mt-res-w');
+      const resHInput = backdrop.querySelector('#mt-res-h');
+      const resLockEl = backdrop.querySelector('#mt-res-lock');
+      const rotSelect = backdrop.querySelector('#mt-rot');
       const subEl = backdrop.querySelector('#mt-meta-sub');
+
+      let vidW = 0;
+      let vidH = 0;
+      let vAspect = 'free';
+      let vCrop = { x: 0, y: 0, w: 1, h: 1 };
+      let vResizeMode = 'orig'; // orig | 1080 | 720 | 480 | 360 | custom
+      const ASPECT_MAP = { free: null, '16:9': 16 / 9, '9:16': 9 / 16, '1:1': 1, '4:3': 4 / 3, '3:4': 3 / 4 };
+
+      const getCroppedDims = () => {
+        const baseW = vidW || 1280;
+        const baseH = vidH || 720;
+        const cw = toEvenPx(baseW * vCrop.w);
+        const ch = toEvenPx(baseH * vCrop.h);
+        const rot = rotSelect?.value || 'none';
+        const swapped = rot === 'cw90' || rot === 'ccw90';
+        return {
+          cw: swapped ? ch : cw,
+          ch: swapped ? cw : ch,
+          cx: toEvenPx(baseW * vCrop.x, 0),
+          cy: toEvenPx(baseH * vCrop.y, 0),
+        };
+      };
+
+      const syncResizeInputsFromPreset = () => {
+        const { cw, ch } = getCroppedDims();
+        if (vResizeMode === 'orig') {
+          resWInput.value = '';
+          resHInput.value = '';
+          resWInput.placeholder = `${cw} px`;
+          resHInput.placeholder = `${ch} px`;
+        } else if (vResizeMode !== 'custom') {
+          const targetH = Number(vResizeMode) || 720;
+          const scale = Math.min(1, targetH / Math.max(1, ch));
+          const outH = toEvenPx(ch * scale);
+          const outW = toEvenPx(cw * scale);
+          resWInput.value = String(outW);
+          resHInput.value = String(outH);
+        }
+      };
+
+      const syncVideoCropOverlay = () => {
+        const show = mode === 'transform' && vidW > 0 && vidH > 0;
+        if (!cropOverlayEl || !cropBoxEl) return;
+        cropOverlayEl.hidden = !show;
+        if (!show) return;
+
+        // Match exact object-fit: contain box inside videoEl
+        const vw = videoEl.clientWidth || videoStageEl.clientWidth || 1;
+        const vh = videoEl.clientHeight || videoStageEl.clientHeight || 1;
+        const ratio = vidW / Math.max(1, vidH);
+        let dw = vw;
+        let dh = vw / ratio;
+        if (dh > vh) {
+          dh = vh;
+          dw = vh * ratio;
+        }
+        const left = (vw - dw) / 2;
+        const top = (vh - dh) / 2;
+        cropOverlayEl.style.left = `${left}px`;
+        cropOverlayEl.style.top = `${top}px`;
+        cropOverlayEl.style.width = `${dw}px`;
+        cropOverlayEl.style.height = `${dh}px`;
+
+        cropBoxEl.style.left = `${(vCrop.x * 100).toFixed(2)}%`;
+        cropBoxEl.style.top = `${(vCrop.y * 100).toFixed(2)}%`;
+        cropBoxEl.style.width = `${(vCrop.w * 100).toFixed(2)}%`;
+        cropBoxEl.style.height = `${(vCrop.h * 100).toFixed(2)}%`;
+
+        const { cw, ch, cx, cy } = getCroppedDims();
+        if (cropReadoutEl) {
+          const isCropped = vCrop.x > 0.005 || vCrop.y > 0.005 || vCrop.w < 0.995 || vCrop.h < 0.995;
+          cropReadoutEl.textContent = isCropped
+            ? L(`Vùng crop: ${cw} × ${ch} px (vị trí x:${cx}, y:${cy})`, `Crop region: ${cw} × ${ch} px (at x:${cx}, y:${cy})`)
+            : L(`Toàn khung hình gốc: ${cw} × ${ch} px`, `Full original frame: ${cw} × ${ch} px`);
+        }
+        if (vResizeMode !== 'custom') syncResizeInputsFromPreset();
+      };
+
+      // Interactive pointer drag on video crop overlay
+      let vCropDrag = null;
+      cropBoxEl?.addEventListener('pointerdown', (e) => {
+        if (mode !== 'transform') return;
+        e.preventDefault();
+        e.stopPropagation();
+        const handle = e.target.closest('[data-vhandle]')?.dataset.vhandle || 'move';
+        try { cropBoxEl.setPointerCapture(e.pointerId); } catch {}
+        vCropDrag = {
+          pointerId: e.pointerId,
+          handle,
+          startX: e.clientX,
+          startY: e.clientY,
+          orig: { ...vCrop },
+          rect: cropOverlayEl.getBoundingClientRect(),
+        };
+      });
+      cropBoxEl?.addEventListener('pointermove', (e) => {
+        if (!vCropDrag || e.pointerId !== vCropDrag.pointerId) return;
+        const dx = (e.clientX - vCropDrag.startX) / Math.max(1, vCropDrag.rect.width);
+        const dy = (e.clientY - vCropDrag.startY) / Math.max(1, vCropDrag.rect.height);
+        const o = vCropDrag.orig;
+        const ar = ASPECT_MAP[vAspect] || null;
+        const vr = vidW / Math.max(1, vidH);
+        let next = { ...o };
+        if (vCropDrag.handle === 'move') {
+          next.x = Math.max(0, Math.min(1 - o.w, o.x + dx));
+          next.y = Math.max(0, Math.min(1 - o.h, o.y + dy));
+        } else {
+          let x0 = o.x, y0 = o.y, x1 = o.x + o.w, y1 = o.y + o.h;
+          if (vCropDrag.handle.includes('w')) x0 = Math.max(0, Math.min(x1 - 0.12, o.x + dx));
+          if (vCropDrag.handle.includes('e')) x1 = Math.min(1, Math.max(x0 + 0.12, o.x + o.w + dx));
+          if (vCropDrag.handle.includes('n')) y0 = Math.max(0, Math.min(y1 - 0.12, o.y + dy));
+          if (vCropDrag.handle.includes('s')) y1 = Math.min(1, Math.max(y0 + 0.12, o.y + o.h + dy));
+          next = clampVideoCropRect({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, ar, vr);
+        }
+        vCrop = next;
+        syncVideoCropOverlay();
+      });
+      const endVCropDrag = () => { vCropDrag = null; };
+      cropBoxEl?.addEventListener('pointerup', endVCropDrag);
+      cropBoxEl?.addEventListener('pointercancel', endVCropDrag);
+
+      // Aspect ratio preset chips
+      backdrop.querySelectorAll('[data-vaspect]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          vAspect = btn.dataset.vaspect;
+          backdrop.querySelectorAll('[data-vaspect]').forEach((b) => b.classList.toggle('active', b === btn));
+          const ar = ASPECT_MAP[vAspect];
+          const vr = (vidW || 16) / Math.max(1, vidH || 9);
+          vCrop = ar ? clampVideoCropRect({ x: 0, y: 0, w: 1, h: 1 }, ar, vr) : { x: 0, y: 0, w: 1, h: 1 };
+          syncVideoCropOverlay();
+        });
+      });
+      backdrop.querySelector('#mt-crop-reset')?.addEventListener('click', () => {
+        vAspect = 'free';
+        vCrop = { x: 0, y: 0, w: 1, h: 1 };
+        backdrop.querySelectorAll('[data-vaspect]').forEach((b) => b.classList.toggle('active', b.dataset.vaspect === 'free'));
+        syncVideoCropOverlay();
+      });
+
+      // Resize preset chips & linked W×H inputs
+      backdrop.querySelectorAll('[data-vresize]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          vResizeMode = btn.dataset.vresize;
+          backdrop.querySelectorAll('[data-vresize]').forEach((b) => b.classList.toggle('active', b === btn));
+          if (vResizeMode === 'custom') {
+            const { cw, ch } = getCroppedDims();
+            if (!resWInput.value) resWInput.value = String(cw);
+            if (!resHInput.value) resHInput.value = String(ch);
+            resWInput.focus();
+          } else {
+            syncResizeInputsFromPreset();
+          }
+        });
+      });
+
+      const activateCustomResizeChip = () => {
+        vResizeMode = 'custom';
+        backdrop.querySelectorAll('[data-vresize]').forEach((b) => b.classList.toggle('active', b.dataset.vresize === 'custom'));
+      };
+      resWInput?.addEventListener('input', () => {
+        activateCustomResizeChip();
+        const w = Number(resWInput.value);
+        if (resLockEl?.checked && w > 0) {
+          const { cw, ch } = getCroppedDims();
+          resHInput.value = String(toEvenPx((w / Math.max(1, cw)) * ch));
+        }
+      });
+      resHInput?.addEventListener('input', () => {
+        activateCustomResizeChip();
+        const h = Number(resHInput.value);
+        if (resLockEl?.checked && h > 0) {
+          const { cw, ch } = getCroppedDims();
+          resWInput.value = String(toEvenPx((h / Math.max(1, ch)) * cw));
+        }
+      });
+      rotSelect?.addEventListener('change', () => syncVideoCropOverlay());
       const panels = {
         trim: backdrop.querySelector('#mt-panel-trim'),
         compress: backdrop.querySelector('#mt-panel-compress'),
@@ -643,12 +934,17 @@ export function openMediaToolsSheet(item, { onDone = null } = {}) {
           previewUrl = URL.createObjectURL(blob);
           videoEl.src = previewUrl;
           videoEl.addEventListener('loadedmetadata', () => {
+            if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+              vidW = videoEl.videoWidth;
+              vidH = videoEl.videoHeight;
+            }
             if (Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
               durationSec = videoEl.duration;
-              const dims = videoEl.videoWidth ? ` • ${videoEl.videoWidth}×${videoEl.videoHeight}` : '';
+              const dims = vidW ? ` • ${vidW}×${vidH}` : '';
               subEl.textContent = `${formatBytes(item.size)} • ${formatSec(durationSec)}${dims}`;
               endInput.value = formatSec(Math.min(durationSec, 30), true);
             }
+            syncVideoCropOverlay();
           }, { once: true });
         }
       } catch {}
@@ -657,7 +953,7 @@ export function openMediaToolsSheet(item, { onDone = null } = {}) {
         const map = {
           trim: L('Xuất đoạn cắt', 'Export Trimmed Video'),
           compress: L('Nén & xuất video', 'Compress & Export'),
-          transform: L('Xoay / Cắt khung hình', 'Apply & Export'),
+          transform: L('Xuất video đã Crop / Resize', 'Export Cropped / Resized'),
           gif: L('Xuất ảnh động GIF', 'Export Animated GIF'),
           audio: L('Xuất tệp âm thanh', 'Export Audio'),
         };
@@ -672,6 +968,7 @@ export function openMediaToolsSheet(item, { onDone = null } = {}) {
             if (el) el.style.display = k === mode ? '' : 'none';
           });
           syncRunButtonLabel();
+          requestAnimationFrame(syncVideoCropOverlay);
         });
       });
 
@@ -772,18 +1069,30 @@ export function openMediaToolsSheet(item, { onDone = null } = {}) {
               argsBuilder: (inF, outF) => buildCompressArgs(inF, outF, { height, crf, fps, format: fmt, mute }),
             };
           } else if (mode === 'transform') {
-            const rotate = backdrop.querySelector('#mt-rot').value;
-            const aspect = backdrop.querySelector('#mt-aspect').value;
+            const rotate = rotSelect.value;
             const flipH = Boolean(backdrop.querySelector('#mt-fliph').checked);
             const flipV = Boolean(backdrop.querySelector('#mt-flipv').checked);
-            if (rotate === 'none' && aspect === 'none' && !flipH && !flipV) {
-              throw new Error(L('Hãy chọn ít nhất 1 thao tác xoay, lật hoặc cắt khung hình', 'Select at least one rotate, flip, or aspect crop option'));
+            const isCropped = vCrop.x > 0.005 || vCrop.y > 0.005 || vCrop.w < 0.995 || vCrop.h < 0.995;
+            const outW = vResizeMode === 'orig' ? 0 : (Number(resWInput.value) || 0);
+            const outH = vResizeMode === 'orig' ? 0 : (Number(resHInput.value) || 0);
+            if (!isCropped && rotate === 'none' && !flipH && !flipV && outW === 0 && outH === 0) {
+              throw new Error(L('Hãy kéo khung crop, nhập kích thước resize, hoặc chọn xoay/lật trước khi xuất', 'Adjust crop box, resize dimensions, or rotate/flip first'));
             }
+            const tag = isCropped && (outW || outH)
+              ? `-crop-${outW || 'auto'}x${outH || 'auto'}`
+              : (isCropped ? '-cropped' : ((outW || outH) ? `-${outW || 'auto'}x${outH || 'auto'}` : '-edited'));
             jobCfg = {
               outputExt: 'mp4',
               outputMime: 'video/mp4',
-              outputSuffix: '-edited',
-              argsBuilder: (inF, outF) => buildTransformArgs(inF, outF, { rotate, flipH, flipV, aspect }),
+              outputSuffix: tag,
+              argsBuilder: (inF, outF) => buildTransformArgs(inF, outF, {
+                cropRect: isCropped ? vCrop : null,
+                rotate,
+                flipH,
+                flipV,
+                resizeWidth: outW,
+                resizeHeight: outH,
+              }),
             };
           } else if (mode === 'gif') {
             const startS = parseTimeToSec(gifStartInput.value);

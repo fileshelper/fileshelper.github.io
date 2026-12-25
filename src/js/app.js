@@ -1663,7 +1663,7 @@ function renderManageTab(container) {
     <div class="info-callout">
       ${t('iosNoteHtml')}
       <div style="margin-top:6px;font-size:11.5px;opacity:0.85;">
-        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v2.3.0
+        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v2.3.1
       </div>
     </div>
   `;
