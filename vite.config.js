@@ -25,6 +25,7 @@ export default defineConfig({
         // Keep heavy on-demand libraries in named lazy-* chunks so Workbox
         // excludes them from initial precache and caches them on first use.
         manualChunks(id) {
+          if (id.includes('image-studio.js')) return 'lazy-img-studio';
           if (!id.includes('node_modules')) return undefined;
           if (id.includes('pdf-lib')) return 'lazy-pdf-lib';
           if (id.includes('mammoth') || id.includes('read-excel-file')) return 'lazy-office';

@@ -62,6 +62,9 @@ export const Icons = {
   table: (s = 20) => svg(`<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18"/><path d="M3 15h18"/><path d="M9 10v10"/>`, s),
   mapPin: (s = 16) => svg(`<path d="M12 21s-6-5.3-6-10a6 6 0 1 1 12 0c0 4.7-6 10-6 10Z"/><circle cx="12" cy="11" r="2.2"/>`, s),
   fileSearch: (s = 20) => svg(`<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h4"/><path d="M14 3v5h5v3"/><circle cx="16.5" cy="16.5" r="3"/><path d="m20.5 20.5-1.8-1.8"/>`, s),
+  crop: (s = 18) => svg(`<path d="M6.5 2.5v13A2 2 0 0 0 8.5 17.5h13"/><path d="M2.5 6.5h13a2 2 0 0 1 2 2v13"/>`, s),
+  wand: (s = 18) => svg(`<path d="m15 4-1 2 2 1-2 1 1 2-2-1-1 2-1-2-2 1 1-2-2-1 2-1-1-2 2 1 1-2 1 2 2-1Z"/><path d="M3 21 13 11"/>`, s),
+  film: (s = 18) => svg(`<rect x="2.5" y="4" width="19" height="16" rx="2.2"/><path d="M7 4v16"/><path d="M17 4v16"/><path d="M2.5 9.5H7"/><path d="M2.5 14.5H7"/><path d="M17 9.5h4.5"/><path d="M17 14.5h4.5"/>`, s),
 };
 
 export function categoryIcon(cat, size = 22) {

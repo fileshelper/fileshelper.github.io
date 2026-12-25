@@ -1438,11 +1438,20 @@ function renderToolsTab(container) {
         ${Icons.chevronRight(16)}
       </button>
 
-      <button type="button" class="tool-card" id="tool-media-ffmpeg">
-        <div class="tool-icon" style="background:rgba(168,85,247,0.14);color:#9333EA;">${Icons.scissors(20)}</div>
+      <button type="button" class="tool-card" id="tool-image-studio">
+        <div class="tool-icon" style="background:rgba(236,72,153,0.14);color:#DB2777;">${Icons.wand(20)}</div>
         <div class="tool-body">
-          <div class="tool-title">${escapeHtml(L('Cắt video & Tách âm thanh (FFmpeg)', 'Trim Video & Extract Audio'))}</div>
-          <div class="tool-desc">${escapeHtml(L('Tách MP3/M4A từ video hoặc cắt nhanh đoạn video ngắn chạy 100% trên máy', 'Extract MP3/M4A or fast stream-copy trim locally on iPhone & desktop'))}</div>
+          <div class="tool-title">${escapeHtml(L('Studio Ảnh chuyên nghiệp (Pro)', 'Image Studio Pro'))}</div>
+          <div class="tool-desc">${escapeHtml(L('Cắt xoay theo tỷ lệ, chỉnh màu/nét, 10 bộ lọc, che mờ bảo mật, vẽ chú thích & đóng dấu Watermark', 'Crop & straighten, color/sharpen, 10 filters, privacy mosaic blur, brush & watermark'))}</div>
+        </div>
+        ${Icons.chevronRight(16)}
+      </button>
+
+      <button type="button" class="tool-card" id="tool-media-ffmpeg">
+        <div class="tool-icon" style="background:rgba(168,85,247,0.14);color:#9333EA;">${Icons.film(20)}</div>
+        <div class="tool-body">
+          <div class="tool-title">${escapeHtml(L('Studio Video chuyên nghiệp (FFmpeg)', 'Video Studio Pro (FFmpeg)'))}</div>
+          <div class="tool-desc">${escapeHtml(L('Cắt chính xác, chỉnh tốc độ, nén 1080p/720p/480p, xoay/cắt khung 9:16, xuất GIF, chụp khung & gộp video', 'Trim & speed, compress/convert, rotate/aspect crop, 2-pass GIF, frame grab, audio & merge'))}</div>
         </div>
         ${Icons.chevronRight(16)}
       </button>
@@ -1525,7 +1534,8 @@ function renderToolsTab(container) {
   container.querySelector('#tool-deep-search').addEventListener('click', openDeepSearchManagerSheet);
   container.querySelector('#tool-ocr').addEventListener('click', openOcrPickerSheet);
   container.querySelector('#tool-pdf-studio').addEventListener('click', openPdfStudioLauncher);
-  container.querySelector('#tool-media-ffmpeg').addEventListener('click', openMediaPickerSheet);
+  container.querySelector('#tool-image-studio').addEventListener('click', openImageStudioPickerSheet);
+  container.querySelector('#tool-media-ffmpeg').addEventListener('click', openVideoStudioLauncher);
   container.querySelector('#tool-qr').addEventListener('click', () => QrTools.openQrSheet({ parentFolderId: state.currentFolderId, onSaved: () => refreshData() }));
   container.querySelector('#tool-duplicates').addEventListener('click', openDuplicateFinderSheet);
   container.querySelector('#tool-large').addEventListener('click', openLargeFilesSheet);
@@ -1653,7 +1663,7 @@ function renderManageTab(container) {
     <div class="info-callout">
       ${t('iosNoteHtml')}
       <div style="margin-top:6px;font-size:11.5px;opacity:0.85;">
-        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v2.2.0
+        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v2.3.0
       </div>
     </div>
   `;
@@ -1889,6 +1899,7 @@ function openItemActionSheet(item, { inViewer = false } = {}) {
       }
     }
     if (isImg) {
+      primaryGroup.push({ label: L('Studio Ảnh chuyên nghiệp (Cắt / Màu / Che mờ)', 'Image Studio Pro (Crop / Color / Blur)'), icon: Icons.wand(18), onClick: () => openImageStudioLazy(item) });
       primaryGroup.push({ label: L('OCR — Trích xuất chữ từ ảnh', 'OCR — Extract text'), icon: Icons.scanText(18), onClick: () => Ocr.openOcrSheet(item, { onIndexed: () => refreshData() }) });
       primaryGroup.push({ label: t('actOptimizeImg'), icon: Icons.sparkles(18), onClick: () => openImageOptimizerSheet(item) });
     }
@@ -1897,7 +1908,7 @@ function openItemActionSheet(item, { inViewer = false } = {}) {
       primaryGroup.push({ label: L('PDF Studio: Xoay / Tách / Xóa trang', 'PDF Studio: Rotate / Split / Delete'), icon: Icons.pdf(18), onClick: () => PdfStudio.openPdfPageEditorSheet({ item, onDone: () => refreshData() }) });
     }
     if (cat === 'video') {
-      primaryGroup.push({ label: L('Cắt video / Tách âm thanh (MP3/M4A)', 'Trim video / Extract audio'), icon: Icons.scissors(18), onClick: () => MediaTools.openMediaToolsSheet(item, { onDone: () => refreshData() }) });
+      primaryGroup.push({ label: L('Studio Video Pro (Cắt / Nén / GIF / Nhạc)', 'Video Studio Pro (Trim / Compress / GIF / Audio)'), icon: Icons.film(18), onClick: () => MediaTools.openMediaToolsSheet(item, { onDone: () => refreshData() }) });
     }
     if (cat === 'audio' && getExtension(item.name) === 'mp3') {
       primaryGroup.push({
@@ -3351,16 +3362,48 @@ function openOcrPickerSheet() {
   });
 }
 
-function openMediaPickerSheet() {
+async function openImageStudioLazy(item) {
+  const mod = await import('./image-studio.js');
+  return mod.openImageStudio(item, { onSaved: () => refreshData() });
+}
+
+function openImageStudioPickerSheet() {
+  const imgs = state.allItems
+    .filter((i) => !i.trashed && i.type === 'file' && getFileCategory(i) === 'image' && getExtension(i.name) !== 'svg')
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  openFilePickerForTool({
+    title: L('Chọn ảnh để mở trong Studio Ảnh Pro', 'Choose a photo for Image Studio Pro'),
+    items: imgs,
+    emptyMsg: L('Chưa có ảnh nào trong kho', 'No photos in your vault'),
+    onPick: (img) => openImageStudioLazy(img),
+  });
+}
+
+function openVideoStudioLauncher() {
   const vids = state.allItems
     .filter((i) => !i.trashed && i.type === 'file' && getFileCategory(i) === 'video')
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-  openFilePickerForTool({
-    title: L('Chọn video để cắt / tách âm thanh', 'Choose a video to trim / extract audio'),
-    items: vids,
-    emptyMsg: L('Chưa có video nào trong kho', 'No videos in your vault'),
-    onPick: (vid) => MediaTools.openMediaToolsSheet(vid, { onDone: () => refreshData() }),
-  });
+  openActionSheet(L('Studio Video Pro', 'Video Studio Pro'), [[
+    {
+      label: L('Chỉnh sửa 1 Video (Cắt, Tốc độ, Nén, Xoay, GIF, Nhạc)', 'Edit a Video (Trim, Speed, Compress, Rotate, GIF, Audio)'),
+      icon: Icons.film(18),
+      onClick: () => openFilePickerForTool({
+        title: L('Chọn video để mở trong Studio Video Pro', 'Choose a video for Video Studio Pro'),
+        items: vids,
+        emptyMsg: L('Chưa có video nào trong kho', 'No videos in your vault'),
+        onPick: (vid) => MediaTools.openMediaToolsSheet(vid, { onDone: () => refreshData() }),
+      }),
+    },
+    {
+      label: L('Gộp nhiều Video thành 1 tệp MP4', 'Merge Multiple Videos into 1 MP4'),
+      icon: Icons.layers(18),
+      onClick: () => MediaTools.openVideoMergeSheet({
+        allItems: state.allItems,
+        parentFolderId: state.currentFolderId,
+        onDone: () => refreshData(),
+      }),
+    },
+  ]]);
 }
 
 function openPdfStudioLauncher() {

@@ -396,7 +396,7 @@ function renderBar(item, kind) {
       <div class="vbar-actions">
         ${kind === 'text' ? `<button type="button" class="vbar-pill" id="vw-save" hidden>${escapeHtml(t('save'))}</button>` : ''}
         ${kind === 'zip' ? `<button type="button" class="vbar-pill" id="vw-extract-all" hidden>${escapeHtml(L('Giải nén hết', 'Extract all'))}</button>` : ''}
-        ${kind === 'image' ? `<button type="button" class="vbar-btn" id="vw-ocr" aria-label="Live Text OCR" title="${escapeHtml(L('Chọn chữ trực tiếp trên ảnh (Live Text)', 'Live Text OCR on image'))}">${Icons.scanText(19)}</button>` : ''}
+        ${kind === 'image' ? `<button type="button" class="vbar-btn" id="vw-img-edit" aria-label="${escapeHtml(L('Studio Ảnh Pro', 'Image Studio Pro'))}" title="${escapeHtml(L('Chỉnh sửa ảnh chuyên nghiệp', 'Edit in Image Studio Pro'))}">${Icons.sliders(19)}</button><button type="button" class="vbar-btn" id="vw-ocr" aria-label="Live Text OCR" title="${escapeHtml(L('Chọn chữ trực tiếp trên ảnh (Live Text)', 'Live Text OCR on image'))}">${Icons.scanText(19)}</button>` : ''}
         <button type="button" class="vbar-btn" id="vw-share" aria-label="${escapeHtml(t('actShare'))}">${Icons.share(20)}</button>
         <button type="button" class="vbar-btn" id="vw-more" aria-label="${escapeHtml(L('Thêm thao tác', 'More actions'))}">${Icons.more(20)}</button>
       </div>
@@ -406,6 +406,11 @@ function renderBar(item, kind) {
 
 function bindBar() {
   root.querySelector('#vw-back').addEventListener('click', closeViewer);
+  root.querySelector('#vw-img-edit')?.addEventListener('click', async () => {
+    if (!current) return;
+    const mod = await import('./image-studio.js');
+    mod.openImageStudio(current.item, { onSaved: () => ctx.refresh() });
+  });
   root.querySelector('#vw-ocr')?.addEventListener('click', () => {
     if (!current) return;
     if (typeof current.toggleLiveText === 'function') {
@@ -1350,7 +1355,7 @@ function renderTimeMedia(body, blob, kind, my) {
           <button type="button" class="chip-btn" data-act="download">${Icons.download(16)}<span>${escapeHtml(L('Tải xuống', 'Download'))}</span></button>
           <button type="button" class="chip-btn" data-act="speed">${Icons.clock(16)}<span id="vw-speed">1x</span></button>
           <button type="button" class="chip-btn ${item.starred ? 'on' : ''}" data-act="star">${starChipInner(item)}</button>
-          ${isVideo ? `<button type="button" class="chip-btn" data-act="mediaTools">${Icons.scissors(15)}<span>${escapeHtml(L('Cắt / Tách nhạc', 'Trim / Audio'))}</span></button>` : ''}
+          ${isVideo ? `<button type="button" class="chip-btn" data-act="mediaTools">${Icons.film(15)}<span>${escapeHtml(L('Studio Video Pro', 'Video Studio Pro'))}</span></button>` : ''}
           <button type="button" class="chip-btn" data-act="info">${Icons.info(16)}<span>${escapeHtml(L('Thông tin', 'Info'))}</span></button>
           <button type="button" class="chip-btn danger" data-act="trash">${Icons.trash(16)}<span>${escapeHtml(t('selDelete'))}</span></button>
         </div>
