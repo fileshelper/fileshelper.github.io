@@ -27,7 +27,8 @@ export default defineConfig({
         manualChunks(id) {
           if (!id.includes('node_modules')) return undefined;
           if (id.includes('pdf-lib')) return 'lazy-pdf-lib';
-          if (id.includes('mammoth') || id.includes('read-excel-file')) return 'lazy-office';
+          if (id.includes('node_modules/xlsx')) return 'lazy-excel';
+          if (id.includes('mammoth')) return 'lazy-office';
           if (id.includes('epubjs') || id.includes('jszip')) return 'lazy-epub';
           if (id.includes('tesseract')) return 'lazy-ocr';
           if (id.includes('@ffmpeg')) return 'lazy-ffmpeg';

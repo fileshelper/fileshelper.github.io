@@ -257,7 +257,7 @@ function resolveKind(item) {
   const ext = getExtension(item.name);
   if (ext === 'zip') return 'zip';
   if (ext === 'docx') return 'docx';
-  if (ext === 'xlsx') return 'xlsx';
+  if (['xlsx', 'xls', 'xlsm', 'xlsb', 'ods'].includes(ext)) return 'xlsx';
   if (ext === 'epub') return 'epub';
   if (cat === 'image' || cat === 'video' || cat === 'audio' || cat === 'pdf') return cat;
   if (isEditableText(item)) return 'text';
@@ -350,7 +350,7 @@ async function mount(item, { siblings, edit }) {
       if (my === session && typeof cleanup === 'function') current.cleanups.push(cleanup);
     } else if (kind === 'xlsx') {
       Thumbnails.setThumbQueuePaused(false);
-      const cleanup = await mountXlsxViewer(body, blob, item);
+      const cleanup = await mountXlsxViewer(body, blob, item, { onSaved: () => ctx.refresh() });
       if (my === session && typeof cleanup === 'function') current.cleanups.push(cleanup);
     } else if (kind === 'epub') {
       Thumbnails.setThumbQueuePaused(false);
@@ -1733,6 +1733,7 @@ async function renderText(body, blob, my, startInEdit) {
   const ext = getExtension(current.item.name);
   const isMd = ext === 'md' || ext === 'markdown';
   const isJson = ext === 'json';
+  const isCsv = ext === 'csv' || ext === 'tsv';
   let mode = startInEdit ? 'edit' : 'view';
   let saved = text;
 
@@ -1742,6 +1743,7 @@ async function renderText(body, blob, my, startInEdit) {
         <button type="button" data-mode="view">${escapeHtml(L('Xem', 'View'))}</button>
         <button type="button" data-mode="edit">${escapeHtml(L('Sửa', 'Edit'))}</button>
       </div>
+      ${isCsv ? `<button type="button" class="mini-btn" id="vw-csv-excel">${Icons.table(13)} ${escapeHtml(L('Xem bảng Excel', 'Excel Grid'))}</button>` : ''}
       ${isJson ? `<button type="button" class="mini-btn" id="vw-json">{ } ${escapeHtml(L('Định dạng', 'Format'))}</button>` : ''}
       <button type="button" class="mini-btn" id="vw-export-pdf" title="${escapeHtml(L('Xuất ra PDF', 'Export to PDF'))}">${Icons.printer(13)} PDF</button>
       <button type="button" class="mini-btn" id="vw-qr" title="${escapeHtml(L('Tạo mã QR từ đoạn bôi đen hoặc toàn tệp', 'QR from selection or file'))}">${Icons.qr(13)} QR</button>
@@ -1789,6 +1791,12 @@ async function renderText(body, blob, my, startInEdit) {
       sync();
       if (mode === 'edit') editor.focus();
     });
+  });
+  body.querySelector('#vw-csv-excel')?.addEventListener('click', async () => {
+    if (!current) return;
+    const csvBlob = new Blob([editor.value], { type: 'text/csv;charset=utf-8' });
+    const cleanup = await mountXlsxViewer(body, csvBlob, current.item, { onSaved: () => ctx.refresh() });
+    if (my === session && typeof cleanup === 'function') current.cleanups.push(cleanup);
   });
   body.querySelector('#vw-json')?.addEventListener('click', () => {
     try {

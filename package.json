@@ -1,6 +1,6 @@
 {
   "name": "fileshelper",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "private": true,
   "description": "FilesHelper — offline-first file manager PWA for iPhone",
   "type": "module",
@@ -21,8 +21,8 @@
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "4.10.38",
     "qrcode": "^1.5.4",
-    "read-excel-file": "^9.3.32",
-    "tesseract.js": "^7.0.0"
+    "tesseract.js": "^7.0.0",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
     "vite": "^6.3.5",

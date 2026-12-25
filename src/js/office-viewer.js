@@ -7,8 +7,10 @@
 //   - .epub -> epubjs (+ jszip) with TOC drawer, font size, dark mode & CFI bookmark
 // ==========================================================================
 
-import { getLang, escapeHtml } from './i18n.js';
+import { getLang, escapeHtml, splitFilename } from './i18n.js';
 import { Icons } from './icons.js';
+import * as Storage from './storage.js';
+import { showToast } from './ui.js';
 import { exportTextToPdf } from './export-pdf.js';
 
 const L = (vi, en) => (getLang() === 'vi' ? vi : en);
@@ -65,93 +67,403 @@ export async function mountDocxViewer(body, blob, item) {
 }
 
 // ==========================================================================
-// 2. XLSX Spreadsheet Viewer (read-excel-file)
+// 2. Pro Excel & Spreadsheet Viewer (SheetJS CE 0.20.3 — .xlsx/.xls/.xlsm/.xlsb/.ods/.csv)
+//
+// Features:
+//   - Multi-sheet bottom tabs (like Microsoft Excel)
+//   - Real Excel column letters (A, B, C...) & sticky row numbers (1, 2, 3...)
+//   - Exact formatted cell values (currency, dates, percentages) + formulas (`=SUM(...)`)
+//   - Real merged cells (`colspan`/`rowspan`) & Excel column widths (`!cols`)
+//   - Interactive Formula Bar (`C14 | fx =SUM(...) | Copy`) on cell tap
+//   - Live Column Auto-Stats (`SUM • AVG • COUNT • MIN/MAX`) for numeric columns
+//   - Click any column letter to sort (Original -> Asc -> Desc, smart numeric + vi sort)
+//   - Instant search with highlighted matches, Freeze Row 1, Wrap Text, Export CSV & PDF
 // ==========================================================================
 
-const ROWS_PER_PAGE = 500;
+const ROWS_PER_PAGE = 250;
+const MAX_DISPLAY_COLS = 80;
+const MAX_DISPLAY_ROWS = 10000;
 
-export async function mountXlsxViewer(body, blob, item) {
-  body.innerHTML = `<div class="office-loading"><div class="viewer-spinner"></div><span>${escapeHtml(L('Đang đọc bảng tính Excel…', 'Opening Excel spreadsheet…'))}</span></div>`;
-  const mod = await import('read-excel-file/browser');
-  const readXlsxFile = mod.default || mod;
-  const readSheetNames = mod.readSheetNames;
+export function colIndexToLetter(index) {
+  let n = Number(index) + 1;
+  let out = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out || 'A';
+}
 
-  const sheetNames = typeof readSheetNames === 'function'
-    ? await readSheetNames(blob)
-    : ['Sheet 1'];
+export function extractSheetModel(XLSX, ws, { maxCols = MAX_DISPLAY_COLS, maxRows = MAX_DISPLAY_ROWS } = {}) {
+  if (!ws || !ws['!ref']) {
+    return { rows: [], rowCount: 0, colCount: 0, colWidths: [], anchorMap: new Map(), skipSet: new Set(), truncatedRows: false, truncatedCols: false };
+  }
 
-  let currentSheet = sheetNames[0] || 1;
-  let allRows = [];
+  const range = XLSX.utils.decode_range(ws['!ref']);
+  const rStart = Math.max(0, range.s.r);
+  const cStart = Math.max(0, range.s.c);
+  const rEndRaw = Math.max(rStart, range.e.r);
+  const cEndRaw = Math.max(cStart, range.e.c);
+
+  const rEnd = Math.min(rEndRaw, rStart + maxRows - 1);
+  const cEnd = Math.min(cEndRaw, cStart + maxCols - 1);
+  const truncatedRows = rEndRaw > rEnd;
+  const truncatedCols = cEndRaw > cEnd;
+
+  const rawRows = [];
+  let lastNonEmptyRow = -1;
+  let maxUsedCol = 0;
+
+  for (let r = rStart; r <= rEnd; r++) {
+    const rowArr = [];
+    let rowHasValue = false;
+    for (let c = cStart; c <= cEnd; c++) {
+      const addr = XLSX.utils.encode_cell({ r, c });
+      const cell = ws[addr];
+      if (!cell || (cell.v === undefined && cell.w === undefined && !cell.f)) {
+        rowArr.push(null);
+      } else {
+        const display = cell.w !== undefined ? String(cell.w) : (cell.v !== undefined ? String(cell.v) : '');
+        const type = cell.t || (typeof cell.v === 'number' ? 'n' : 's');
+        const numVal = type === 'n' && Number.isFinite(Number(cell.v)) ? Number(cell.v) : null;
+        const formula = cell.f ? `=${cell.f}` : '';
+        rowArr.push({
+          addr,
+          r: r - rStart,
+          c: c - cStart,
+          display,
+          raw: cell.v !== undefined ? cell.v : display,
+          type,
+          numVal,
+          formula,
+        });
+        if (display !== '' || formula !== '') {
+          rowHasValue = true;
+          if (c - cStart + 1 > maxUsedCol) maxUsedCol = c - cStart + 1;
+        }
+      }
+    }
+    rawRows.push(rowArr);
+    if (rowHasValue) lastNonEmptyRow = r - rStart;
+  }
+
+  const rowCount = lastNonEmptyRow + 1;
+  const colCount = Math.max(1, maxUsedCol);
+  const rows = rawRows.slice(0, rowCount).map((row) => row.slice(0, colCount));
+
+  // Build merge maps (relative to rStart / cStart)
+  const anchorMap = new Map();
+  const skipSet = new Set();
+  for (const m of ws['!merges'] || []) {
+    const sr = m.s.r - rStart;
+    const sc = m.s.c - cStart;
+    const er = Math.min(rowCount - 1, m.e.r - rStart);
+    const ec = Math.min(colCount - 1, m.e.c - cStart);
+    if (sr < 0 || sc < 0 || sr >= rowCount || sc >= colCount) continue;
+    const rowspan = Math.max(1, er - sr + 1);
+    const colspan = Math.max(1, ec - sc + 1);
+    if (rowspan === 1 && colspan === 1) continue;
+    anchorMap.set(`${sr},${sc}`, { rowspan, colspan });
+    for (let rr = sr; rr <= er; rr++) {
+      for (let cc = sc; cc <= ec; cc++) {
+        if (rr === sr && cc === sc) continue;
+        skipSet.add(`${rr},${cc}`);
+      }
+    }
+  }
+
+  // Column widths from Excel metadata (`!cols`)
+  const wsCols = ws['!cols'] || [];
+  const colWidths = [];
+  for (let c = 0; c < colCount; c++) {
+    const info = wsCols[c + cStart];
+    let px = 118;
+    if (info?.wpx) px = info.wpx;
+    else if (info?.wch) px = Math.round(info.wch * 8.2 + 22);
+    else {
+      // Auto-estimate from first 30 rows
+      let maxLen = 6;
+      for (let r = 0; r < Math.min(rowCount, 30); r++) {
+        const len = (rows[r]?.[c]?.display || '').length;
+        if (len > maxLen) maxLen = len;
+      }
+      px = Math.round(Math.min(28, maxLen) * 8 + 26);
+    }
+    colWidths.push(Math.max(72, Math.min(320, px)));
+  }
+
+  return { rows, rowCount, colCount, colWidths, anchorMap, skipSet, truncatedRows, truncatedCols };
+}
+
+function highlightMatch(text, query) {
+  if (!query) return escapeHtml(text);
+  const lower = text.toLowerCase();
+  const q = query.toLowerCase();
+  const idx = lower.indexOf(q);
+  if (idx < 0) return escapeHtml(text);
+  return (
+    escapeHtml(text.slice(0, idx)) +
+    `<mark class="xlsx-mark">${escapeHtml(text.slice(idx, idx + q.length))}</mark>` +
+    escapeHtml(text.slice(idx + q.length))
+  );
+}
+
+function formatStatNum(n) {
+  if (!Number.isFinite(n)) return '—';
+  return Math.abs(n) >= 1000
+    ? n.toLocaleString(undefined, { maximumFractionDigits: 2 })
+    : Number(n.toFixed(4)).toString();
+}
+
+export async function mountXlsxViewer(body, blob, item, { onSaved = null } = {}) {
+  body.innerHTML = `<div class="office-loading"><div class="viewer-spinner"></div><span>${escapeHtml(L('Đang phân tích bảng tính Excel…', 'Parsing Excel workbook…'))}</span></div>`;
+
+  const XLSX = await import('xlsx');
+  const ab = await blob.arrayBuffer();
+  let wb = XLSX.read(new Uint8Array(ab), {
+    type: 'array',
+    cellFormula: true,
+    cellNF: true,
+    cellDates: false,
+  });
+
+  const sheetNames = wb.SheetNames || [];
+  if (sheetNames.length === 0) {
+    body.innerHTML = `<div class="office-empty">${escapeHtml(L('Tệp Excel không có trang tính nào.', 'This workbook contains no sheets.'))}</div>`;
+    return () => { wb = null; body.innerHTML = ''; };
+  }
+
+  let activeSheetName = sheetNames[0];
+  let model = null;
   let visibleLimit = ROWS_PER_PAGE;
   let filterText = '';
+  let freezeHeader = true;
+  let wrapText = false;
+  let sortCol = -1;
+  let sortDir = 0; // 0 = original, 1 = asc, -1 = desc
+  let selectedCell = null; // { r, c, cell, addr }
 
   body.innerHTML = `
-    <div class="office-toolbar xlsx-toolbar">
-      <div class="xlsx-sheets" id="xlsx-sheets">
-        ${sheetNames.map((nm, idx) => `
-          <button type="button" class="xlsx-sheet-tab ${idx === 0 ? 'active' : ''}" data-sheet="${escapeHtml(nm)}">${escapeHtml(nm)}</button>
-        `).join('')}
+    <div class="xlsx-pro-shell">
+      <div class="office-toolbar xlsx-pro-toolbar">
+        <div class="xlsx-search-box">
+          ${Icons.search(14)}
+          <input type="search" id="xlsx-filter" class="xlsx-filter-input" placeholder="${escapeHtml(L('Tìm trong trang tính…', 'Search in sheet…'))}" />
+          <span class="xlsx-count" id="xlsx-count"></span>
+        </div>
+        <div class="xlsx-tool-actions">
+          <button type="button" class="mini-btn active" id="xlsx-freeze" title="${escapeHtml(L('Cố định dòng đầu tiên', 'Freeze top row'))}">${escapeHtml(L('Cố định dòng 1', 'Freeze Row 1'))}</button>
+          <button type="button" class="mini-btn" id="xlsx-wrap" title="${escapeHtml(L('Tự động xuống dòng trong ô', 'Wrap text in cells'))}">${escapeHtml(L('Xuống dòng', 'Wrap'))}</button>
+          <button type="button" class="mini-btn" id="xlsx-export-csv">${Icons.download(13)} CSV</button>
+          <button type="button" class="mini-btn" id="xlsx-export-pdf">${Icons.printer(13)} PDF</button>
+        </div>
       </div>
-      <div class="xlsx-filter-row">
-        <input type="search" id="xlsx-filter" class="xlsx-filter-input" placeholder="${escapeHtml(L('Lọc nhanh trong sheet…', 'Filter rows in sheet…'))}" />
-        <span class="xlsx-count" id="xlsx-count"></span>
+
+      <div class="xlsx-formula-bar" id="xlsx-formula-bar">
+        <span class="xlsx-cell-ref" id="xlsx-cell-ref">A1</span>
+        <span class="xlsx-fx-badge">fx</span>
+        <div class="xlsx-fx-val" id="xlsx-fx-val">${escapeHtml(L('Chạm vào ô bất kỳ để xem giá trị / công thức và thống kê cột', 'Tap any cell to inspect value, formula & column stats'))}</div>
+        <button type="button" class="mini-btn" id="xlsx-copy-cell" hidden>${Icons.copy(12)} ${escapeHtml(L('Chép', 'Copy'))}</button>
+      </div>
+
+      <div class="xlsx-scroll" id="xlsx-table-wrap"></div>
+
+      <div class="xlsx-bottom-bar">
+        <div class="xlsx-sheets" id="xlsx-sheets">
+          ${sheetNames.map((nm, idx) => `
+            <button type="button" class="xlsx-sheet-tab ${idx === 0 ? 'active' : ''}" data-sheet="${escapeHtml(nm)}">${escapeHtml(nm)}</button>
+          `).join('')}
+        </div>
+        <div class="xlsx-stats-pill" id="xlsx-stats"></div>
       </div>
     </div>
-    <div class="xlsx-scroll" id="xlsx-table-wrap"></div>
   `;
 
   const wrap = body.querySelector('#xlsx-table-wrap');
   const countEl = body.querySelector('#xlsx-count');
   const filterInput = body.querySelector('#xlsx-filter');
+  const freezeBtn = body.querySelector('#xlsx-freeze');
+  const wrapBtn = body.querySelector('#xlsx-wrap');
+  const cellRefEl = body.querySelector('#xlsx-cell-ref');
+  const fxValEl = body.querySelector('#xlsx-fx-val');
+  const copyCellBtn = body.querySelector('#xlsx-copy-cell');
+  const statsEl = body.querySelector('#xlsx-stats');
 
-  const formatCell = (val) => {
-    if (val === null || val === undefined) return '';
-    if (val instanceof Date) return val.toLocaleDateString();
-    return String(val);
+  const updateColumnStats = (colIdx) => {
+    if (!model || model.rowCount === 0 || colIdx < 0 || colIdx >= model.colCount) {
+      statsEl.textContent = '';
+      return;
+    }
+    const startR = freezeHeader && model.rowCount > 1 ? 1 : 0;
+    let sum = 0;
+    let count = 0;
+    let min = Infinity;
+    let max = -Infinity;
+    for (let r = startR; r < model.rowCount; r++) {
+      const cell = model.rows[r]?.[colIdx];
+      if (cell && cell.numVal !== null) {
+        sum += cell.numVal;
+        count++;
+        if (cell.numVal < min) min = cell.numVal;
+        if (cell.numVal > max) max = cell.numVal;
+      }
+    }
+    if (count > 0) {
+      const avg = sum / count;
+      const colL = colIndexToLetter(colIdx);
+      statsEl.textContent = L(
+        `Cột ${colL}: Tổng ${formatStatNum(sum)} • TB ${formatStatNum(avg)} • Đếm ${count}`,
+        `Col ${colL}: SUM ${formatStatNum(sum)} • AVG ${formatStatNum(avg)} • CNT ${count}`
+      );
+    } else {
+      let nonEmpty = 0;
+      for (let r = startR; r < model.rowCount; r++) {
+        if (model.rows[r]?.[colIdx]?.display) nonEmpty++;
+      }
+      statsEl.textContent = L(`Cột ${colIndexToLetter(colIdx)}: ${nonEmpty} ô có dữ liệu`, `Col ${colIndexToLetter(colIdx)}: ${nonEmpty} non-empty`);
+    }
+  };
+
+  const updateFormulaBar = () => {
+    if (!selectedCell) {
+      cellRefEl.textContent = '—';
+      fxValEl.textContent = L('Chạm vào ô bất kỳ để xem giá trị / công thức và thống kê cột', 'Tap any cell to inspect value, formula & column stats');
+      copyCellBtn.hidden = true;
+      return;
+    }
+    const { addr, cell, c } = selectedCell;
+    cellRefEl.textContent = addr;
+    if (!cell) {
+      fxValEl.textContent = '';
+      copyCellBtn.hidden = true;
+    } else if (cell.formula) {
+      fxValEl.textContent = `${cell.formula}   →   ${cell.display}`;
+      copyCellBtn.hidden = false;
+    } else {
+      fxValEl.textContent = cell.display;
+      copyCellBtn.hidden = !cell.display;
+    }
+    updateColumnStats(c);
   };
 
   const renderTable = () => {
-    const q = filterText.trim().toLowerCase();
-    const headerRow = allRows[0] || [];
-    const dataRows = allRows.slice(1);
-    const filtered = q
-      ? dataRows.filter((row) => row.some((c) => formatCell(c).toLowerCase().includes(q)))
-      : dataRows;
-
-    const colCount = Math.max(
-      headerRow.length,
-      ...filtered.slice(0, 50).map((r) => r.length),
-      1
-    );
-    const slice = filtered.slice(0, visibleLimit);
-    countEl.textContent = L(`${filtered.length} dòng · ${colCount} cột`, `${filtered.length} rows · ${colCount} cols`);
-
-    if (allRows.length === 0) {
-      wrap.innerHTML = `<div class="office-empty">${escapeHtml(L('Trang tính trống', 'Sheet is empty'))}</div>`;
+    if (!model || model.rowCount === 0) {
+      countEl.textContent = L('Trống', 'Empty');
+      wrap.innerHTML = `<div class="office-empty">${escapeHtml(L('Trang tính này chưa có dữ liệu.', 'This sheet has no data.'))}</div>`;
+      statsEl.textContent = '';
       return;
     }
 
+    const q = filterText.trim();
+    const qLower = q.toLowerCase();
+    const isFlatView = Boolean(q) || sortDir !== 0;
+
+    // Build display row indices
+    let rowIndices = Array.from({ length: model.rowCount }, (_, i) => i);
+    const hasStickyTopRow = freezeHeader && model.rowCount > 1;
+    let bodyIndices = hasStickyTopRow ? rowIndices.slice(1) : rowIndices;
+
+    if (q) {
+      bodyIndices = bodyIndices.filter((ri) =>
+        model.rows[ri].some((cell) => cell && (cell.display.toLowerCase().includes(qLower) || cell.formula.toLowerCase().includes(qLower)))
+      );
+    }
+
+    if (sortCol >= 0 && sortDir !== 0) {
+      bodyIndices = [...bodyIndices].sort((ia, ib) => {
+        const ca = model.rows[ia]?.[sortCol];
+        const cb = model.rows[ib]?.[sortCol];
+        const aEmpty = !ca || ca.display === '';
+        const bEmpty = !cb || cb.display === '';
+        if (aEmpty && bEmpty) return 0;
+        if (aEmpty) return 1;
+        if (bEmpty) return -1;
+        if (ca.numVal !== null && cb.numVal !== null) {
+          return (ca.numVal - cb.numVal) * sortDir;
+        }
+        return ca.display.localeCompare(cb.display, undefined, { numeric: true, sensitivity: 'base' }) * sortDir;
+      });
+    }
+
+    const totalFiltered = bodyIndices.length + (hasStickyTopRow ? 1 : 0);
+    const slice = bodyIndices.slice(0, visibleLimit);
+    countEl.textContent = q
+      ? L(`${bodyIndices.length}/${model.rowCount - (hasStickyTopRow ? 1 : 0)} dòng`, `${bodyIndices.length}/${model.rowCount - (hasStickyTopRow ? 1 : 0)} rows`)
+      : L(`${model.rowCount} dòng · ${model.colCount} cột`, `${model.rowCount} rows · ${model.colCount} cols`);
+
+    const renderDataCells = (ri, isHeaderRow = false) => {
+      const row = model.rows[ri] || [];
+      let html = '';
+      for (let ci = 0; ci < model.colCount; ci++) {
+        if (!isFlatView && model.skipSet.has(`${ri},${ci}`)) continue;
+        const merge = !isFlatView ? model.anchorMap.get(`${ri},${ci}`) : null;
+        const spanAttrs = merge
+          ? `${merge.rowspan > 1 ? ` rowspan="${merge.rowspan}"` : ''}${merge.colspan > 1 ? ` colspan="${merge.colspan}"` : ''}`
+          : '';
+        const cell = row[ci];
+        const addr = cell?.addr || `${colIndexToLetter(ci)}${ri + 1}`;
+        const classes = ['xlsx-cell'];
+        if (cell?.type === 'n') classes.push('num');
+        else if (cell?.type === 'b') classes.push('bool');
+        else if (cell?.type === 'e') classes.push('err');
+        if (cell?.formula) classes.push('has-fx');
+        if (selectedCell && selectedCell.r === ri && selectedCell.c === ci) classes.push('selected');
+        if (isHeaderRow) classes.push('frozen-hdr');
+
+        const inner = cell ? highlightMatch(cell.display, q) : '';
+        const tag = isHeaderRow ? 'th' : 'td';
+        html += `<${tag} class="${classes.join(' ')}" data-r="${ri}" data-c="${ci}" data-addr="${addr}"${spanAttrs}>${inner}</${tag}>`;
+      }
+      return html;
+    };
+
+    wrap.classList.toggle('wrap-text', wrapText);
     wrap.innerHTML = `
-      <table class="xlsx-table">
+      ${model.truncatedRows || model.truncatedCols ? `
+        <div class="xlsx-trunc-banner">
+          ${escapeHtml(L(
+            `Đang hiển thị tối đa ${MAX_DISPLAY_ROWS} dòng × ${MAX_DISPLAY_COLS} cột để giữ mượt bộ nhớ trình duyệt.`,
+            `Showing up to ${MAX_DISPLAY_ROWS} rows × ${MAX_DISPLAY_COLS} cols for smooth browser memory.`
+          ))}
+        </div>
+      ` : ''}
+      <table class="xlsx-table xlsx-pro-table">
+        <colgroup>
+          <col style="width:46px;" />
+          ${model.colWidths.map((w) => `<col style="width:${w}px;" />`).join('')}
+        </colgroup>
         <thead>
-          <tr>
-            <th class="xlsx-rn">#</th>
-            ${Array.from({ length: colCount }, (_, ci) => `<th>${escapeHtml(formatCell(headerRow[ci]) || `C${ci + 1}`)}</th>`).join('')}
+          <tr class="xlsx-col-letters">
+            <th class="xlsx-rn xlsx-corner"></th>
+            ${Array.from({ length: model.colCount }, (_, ci) => {
+              const arrow = sortCol === ci ? (sortDir === 1 ? ' ▲' : (sortDir === -1 ? ' ▼' : '')) : '';
+              return `<th class="xlsx-col-hdr ${sortCol === ci && sortDir !== 0 ? 'sorted' : ''}" data-sort-col="${ci}">${colIndexToLetter(ci)}${arrow}</th>`;
+            }).join('')}
           </tr>
+          ${hasStickyTopRow ? `
+            <tr class="xlsx-frozen-row">
+              <th class="xlsx-rn">1</th>
+              ${renderDataCells(0, true)}
+            </tr>
+          ` : ''}
         </thead>
         <tbody>
-          ${slice.map((row, ri) => `
+          ${slice.map((ri) => `
             <tr>
-              <td class="xlsx-rn">${ri + 2}</td>
-              ${Array.from({ length: colCount }, (_, ci) => `<td>${escapeHtml(formatCell(row[ci]))}</td>`).join('')}
+              <td class="xlsx-rn">${ri + 1}</td>
+              ${renderDataCells(ri, false)}
             </tr>
           `).join('')}
         </tbody>
       </table>
-      ${filtered.length > visibleLimit ? `
+      ${bodyIndices.length > visibleLimit ? `
         <div class="xlsx-more-wrap">
           <button type="button" class="pill-btn subtle" id="xlsx-more">
-            ${escapeHtml(L(`Hiển thị thêm (${Math.min(ROWS_PER_PAGE, filtered.length - visibleLimit)} / ${filtered.length - visibleLimit} dòng còn lại)`, `Show more (${filtered.length - visibleLimit} remaining)`))}
+            ${escapeHtml(L(
+              `Hiển thị thêm (${Math.min(ROWS_PER_PAGE, bodyIndices.length - visibleLimit)} / ${bodyIndices.length - visibleLimit} dòng còn lại)`,
+              `Show more (${bodyIndices.length - visibleLimit} remaining)`
+            ))}
           </button>
         </div>
       ` : ''}
@@ -161,14 +473,58 @@ export async function mountXlsxViewer(body, blob, item) {
       visibleLimit += ROWS_PER_PAGE;
       renderTable();
     });
+
+    wrap.querySelectorAll('[data-sort-col]').forEach((th) => {
+      th.addEventListener('click', () => {
+        const ci = Number(th.dataset.sortCol);
+        if (sortCol !== ci) {
+          sortCol = ci;
+          sortDir = 1;
+        } else if (sortDir === 1) {
+          sortDir = -1;
+        } else {
+          sortCol = -1;
+          sortDir = 0;
+        }
+        renderTable();
+      });
+    });
+
+    wrap.querySelector('.xlsx-pro-table')?.addEventListener('click', (ev) => {
+      const td = ev.target.closest('.xlsx-cell');
+      if (!td) return;
+      const r = Number(td.dataset.r);
+      const c = Number(td.dataset.c);
+      const addr = td.dataset.addr || `${colIndexToLetter(c)}${r + 1}`;
+      wrap.querySelectorAll('.xlsx-cell.selected').forEach((el) => el.classList.remove('selected'));
+      td.classList.add('selected');
+      selectedCell = { r, c, addr, cell: model.rows[r]?.[c] || null };
+      updateFormulaBar();
+    });
   };
 
-  const loadSheet = async (name) => {
-    currentSheet = name;
+  const loadSheet = (name) => {
+    activeSheetName = name;
     visibleLimit = ROWS_PER_PAGE;
-    wrap.innerHTML = `<div class="office-loading"><div class="viewer-spinner"></div><span>${escapeHtml(L('Đang tải trang tính…', 'Loading sheet…'))}</span></div>`;
-    allRows = await readXlsxFile(blob, { sheet: name });
+    sortCol = -1;
+    sortDir = 0;
+    selectedCell = null;
+    const ws = wb.Sheets[name];
+    model = extractSheetModel(XLSX, ws);
+    updateFormulaBar();
     renderTable();
+    // Auto-show stats for the first numeric column if found
+    let firstNumCol = -1;
+    const startR = model.rowCount > 1 ? 1 : 0;
+    for (let c = 0; c < model.colCount && firstNumCol < 0; c++) {
+      for (let r = startR; r < Math.min(model.rowCount, 40); r++) {
+        if (model.rows[r]?.[c]?.numVal !== null) {
+          firstNumCol = c;
+          break;
+        }
+      }
+    }
+    if (firstNumCol >= 0) updateColumnStats(firstNumCol);
   };
 
   body.querySelectorAll('[data-sheet]').forEach((btn) => {
@@ -188,10 +544,69 @@ export async function mountXlsxViewer(body, blob, item) {
     }, 120);
   });
 
-  await loadSheet(currentSheet);
+  freezeBtn?.addEventListener('click', () => {
+    freezeHeader = !freezeHeader;
+    freezeBtn.classList.toggle('active', freezeHeader);
+    renderTable();
+  });
+
+  wrapBtn?.addEventListener('click', () => {
+    wrapText = !wrapText;
+    wrapBtn.classList.toggle('active', wrapText);
+    wrap.classList.toggle('wrap-text', wrapText);
+  });
+
+  copyCellBtn?.addEventListener('click', async () => {
+    if (!selectedCell?.cell) return;
+    const text = selectedCell.cell.display || selectedCell.cell.formula || '';
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(L(`Đã sao chép ô ${selectedCell.addr}`, `Copied cell ${selectedCell.addr}`), 'success');
+    } catch {
+      showToast(L('Không thể tự sao chép', 'Could not copy'), 'error');
+    }
+  });
+
+  body.querySelector('#xlsx-export-csv')?.addEventListener('click', async () => {
+    try {
+      const ws = wb.Sheets[activeSheetName];
+      const csv = '\uFEFF' + XLSX.utils.sheet_to_csv(ws);
+      const { base } = splitFilename(item.name);
+      const safeSheet = activeSheetName.replace(/[^\w\u00C0-\u024F\u1E00-\u1EFF-]+/g, '_').slice(0, 24);
+      const outName = `${base}-${safeSheet}.csv`;
+      await Storage.createTextFile(outName, csv, item.parentId ?? null);
+      showToast(L(`Đã xuất ${outName}`, `Exported ${outName}`), 'success');
+      if (typeof onSaved === 'function') await onSaved();
+    } catch (err) {
+      showToast(err?.message || L('Xuất CSV thất bại', 'CSV export failed'), 'error');
+    }
+  });
+
+  body.querySelector('#xlsx-export-pdf')?.addEventListener('click', () => {
+    if (!model || model.rowCount === 0) return;
+    const maxPrintRows = Math.min(model.rowCount, 400);
+    const tableHtml = `
+      <h3 style="margin:0 0 8pt;">${escapeHtml(activeSheetName)}</h3>
+      <table style="border-collapse:collapse;width:100%;font-size:9pt;">
+        <tbody>
+          ${model.rows.slice(0, maxPrintRows).map((row, ri) => `
+            <tr style="${ri === 0 ? 'background:#F1F5F9;font-weight:700;' : ''}">
+              ${row.map((cell) => `<td style="border:1px solid #CBD5E1;padding:4pt 6pt;text-align:${cell?.type === 'n' ? 'right' : 'left'};">${escapeHtml(cell?.display || '')}</td>`).join('')}
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    `;
+    exportTextToPdf({ title: `${item.name} — ${activeSheetName}`, content: tableHtml, mode: 'html' });
+  });
+
+  loadSheet(activeSheetName);
 
   return () => {
-    allRows = [];
+    clearTimeout(filterTimer);
+    wb = null;
+    model = null;
     body.innerHTML = '';
   };
 }

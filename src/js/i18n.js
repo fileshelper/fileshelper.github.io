@@ -381,7 +381,7 @@ export function getFileCategory(item) {
   ) {
     return 'code';
   }
-  if (['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'pages', 'numbers', 'key', 'rtf', 'epub'].includes(ext)) {
+  if (['doc', 'docx', 'xls', 'xlsx', 'xlsm', 'xlsb', 'ods', 'ppt', 'pptx', 'pages', 'numbers', 'key', 'rtf', 'epub'].includes(ext)) {
     return 'doc';
   }
   return 'other';
