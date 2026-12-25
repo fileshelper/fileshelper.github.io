@@ -280,6 +280,37 @@ export async function addOcrTextToIndex(item, ocrText) {
   return chunks.length;
 }
 
+/**
+ * Push per-page OCR (+ native text layer) from a PDF into MiniSearch & IndexedDB,
+ * preserving exact page numbers (`p.1`, `p.2`, ...) and merging with any already
+ * indexed pages of the same PDF that were not re-scanned in this batch.
+ */
+export async function addPdfOcrPagesToIndex(item, pageEntries = []) {
+  if (!item || !Array.isArray(pageEntries) || pageEntries.length === 0) return 0;
+  const existing = await Storage.getFileChunks(item.id);
+  const byPage = new Map();
+
+  for (const ch of existing) {
+    if (Number.isInteger(ch.page) && ch.text) {
+      byPage.set(ch.page, { loc: ch.loc || `p.${ch.page}`, page: ch.page, text: ch.text });
+    }
+  }
+  for (const entry of pageEntries) {
+    if (!entry || !Number.isInteger(entry.page) || !entry.text?.trim()) continue;
+    byPage.set(entry.page, {
+      loc: `p.${entry.page}`,
+      page: entry.page,
+      text: entry.text.trim().slice(0, 3800),
+    });
+  }
+
+  const merged = Array.from(byPage.values()).sort((a, b) => a.page - b.page);
+  if (merged.length === 0) return 0;
+  await replaceFileInIndex(item, merged, 'ocr');
+  await persistSnapshot();
+  return merged.length;
+}
+
 export async function removeFileFromIndex(fileId) {
   if (!fileId) return;
   try {

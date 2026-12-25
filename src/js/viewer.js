@@ -1278,10 +1278,16 @@ function renderPdf(body, blob, my) {
   body.innerHTML = `
     <div class="office-toolbar">
       <span class="office-badge">PDF</span>
-      <button type="button" class="mini-btn" id="vw-pdf-edit">${Icons.edit(13)} ${escapeHtml(L('Xoay / Tách / Xóa trang', 'Rotate / Split / Delete'))}</button>
+      <div class="epub-nav-group">
+        <button type="button" class="mini-btn" id="vw-pdf-ocr">${Icons.scanText(13)} OCR</button>
+        <button type="button" class="mini-btn" id="vw-pdf-edit">${Icons.edit(13)} ${escapeHtml(L('Xoay / Tách / Xóa', 'Rotate / Split'))}</button>
+      </div>
     </div>
     <div class="pdf-pages" id="vw-pdf">${loadingHtml(L('Đang kết xuất trang PDF…', 'Rendering PDF pages…'))}</div>
   `;
+  body.querySelector('#vw-pdf-ocr')?.addEventListener('click', () => {
+    if (current) openOcrSheet(current.item, { onIndexed: () => ctx.refresh() });
+  });
   body.querySelector('#vw-pdf-edit')?.addEventListener('click', () => {
     if (current) openPdfPageEditorSheet({ item: current.item, onDone: () => ctx.refresh() });
   });

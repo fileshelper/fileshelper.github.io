@@ -1,25 +1,63 @@
 // ==========================================================================
-// FilesHelper — On-Device Image OCR Engine (`tesseract.js` v7 WASM Worker)
+// FilesHelper — On-Device Image & PDF OCR Engine (`tesseract.js` v7 WASM)
+//
+// Supports BOTH:
+//   - Images (JPG, PNG, WebP, HEIC, screenshots, receipts)
+//   - PDFs (scanned PDFs AND PDF pages containing embedded images!)
 //
 // iOS Safari safety:
-//   - Lazy-loads `tesseract.js` only on demand (excluded from SW precache).
-//   - Pre-scales huge images down to <= 1600px grayscale/high-contrast JPEG
-//     and immediately frees canvas/ImageBitmap before WASM starts.
-//   - Explicitly terminates the Tesseract Worker in `finally` to reclaim 100%
-//     of WASM heap memory right after recognition completes or is cancelled.
-//   - Automatically pushes extracted text into MiniSearch + item.aiMeta.ocrText!
+//   - Lazy-loads `tesseract.js` & `pdfjs-dist` only on demand.
+//   - Pre-scales images & rendered PDF pages to <= 1600px grayscale/contrast
+//     JPEG and immediately clears canvas (`width = height = 0`) + `page.cleanup()`.
+//   - Reuses ONE Tesseract Worker across a PDF page range (up to 20 pages/batch),
+//     yields between pages, and ALWAYS terminates Worker + destroys PDFDocument
+//     in `finally` to reclaim 100% of WASM & canvas memory.
+//   - Automatically pushes extracted text (with exact PDF page numbers) into
+//     MiniSearch Deep Search + `item.aiMeta.ocrText`.
 // ==========================================================================
 
-import { getLang, escapeHtml, splitFilename, t } from './i18n.js';
+import { getLang, escapeHtml, getFileCategory, splitFilename, t } from './i18n.js';
 import { Icons } from './icons.js';
 import * as Storage from './storage.js';
 import * as Thumbnails from './thumbnails.js';
 import * as SearchEngine from './search-engine.js';
 import { openQrSheet } from './qr-tools.js';
 import { openSheet, showToast } from './ui.js';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 
 const L = (vi, en) => (getLang() === 'vi' ? vi : en);
 const MAX_OCR_EDGE = 1600;
+const MAX_PDF_OCR_PAGES = 20;
+
+/**
+ * Parse a user page range string such as "1-5, 8, 10-12" into sorted unique
+ * 1-based page numbers within [1, totalPages], capped safely at `maxPages`.
+ */
+export function parsePageRange(input, totalPages, maxPages = MAX_PDF_OCR_PAGES) {
+  const total = Math.max(0, Number(totalPages) || 0);
+  if (total === 0) return [];
+  const raw = String(input || '').trim();
+  if (!raw || /^(all|tat ca|tất cả|\*)$/i.test(raw)) {
+    return Array.from({ length: Math.min(total, maxPages) }, (_, i) => i + 1);
+  }
+  const set = new Set();
+  for (const part of raw.split(/[,;]+/)) {
+    const token = part.trim();
+    if (!token) continue;
+    const rangeMatch = /^(\d+)\s*[-–]\s*(\d+)$/.exec(token);
+    if (rangeMatch) {
+      const a = Math.max(1, Math.min(total, Number(rangeMatch[1])));
+      const b = Math.max(1, Math.min(total, Number(rangeMatch[2])));
+      const lo = Math.min(a, b);
+      const hi = Math.max(a, b);
+      for (let p = lo; p <= hi && set.size < maxPages; p++) set.add(p);
+    } else if (/^\d+$/.test(token)) {
+      const n = Number(token);
+      if (n >= 1 && n <= total && set.size < maxPages) set.add(n);
+    }
+  }
+  return Array.from(set).sort((a, b) => a - b);
+}
 
 async function preprocessImageForOcr(blob) {
   let bitmap = null;
@@ -57,7 +95,6 @@ async function preprocessImageForOcr(blob) {
     const ctx = canvas.getContext('2d');
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, tw, th);
-    // Subtle contrast boost improves screenshot & receipt OCR accuracy
     if ('filter' in ctx) ctx.filter = 'grayscale(100%) contrast(120%)';
     ctx.drawImage(src, 0, 0, tw, th);
 
@@ -74,13 +111,81 @@ async function preprocessImageForOcr(blob) {
   }
 }
 
+async function renderPdfPageToOcrBlob(page) {
+  let canvas = null;
+  try {
+    const vp0 = page.getViewport({ scale: 1 });
+    const longest = Math.max(vp0.width || 600, vp0.height || 800);
+    const scale = Math.min(2.2, MAX_OCR_EDGE / longest);
+    const vp = page.getViewport({ scale });
+
+    canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(vp.width));
+    canvas.height = Math.max(1, Math.round(vp.height));
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    if ('filter' in ctx) ctx.filter = 'grayscale(100%) contrast(118%)';
+    await page.render({ canvasContext: ctx, viewport: vp }).promise;
+
+    return await new Promise((resolve, reject) => {
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PDF page render failed'))), 'image/jpeg', 0.9);
+    });
+  } finally {
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }
+}
+
+async function pageHasEmbeddedImages(page, pdfjs) {
+  try {
+    const opList = await page.getOperatorList();
+    const OPS = pdfjs.OPS || {};
+    const imgOps = new Set([
+      OPS.paintImageXObject,
+      OPS.paintInlineImageXObject,
+      OPS.paintImageMaskXObject,
+      OPS.paintImageXObjectRepeat,
+      OPS.paintJpegXObject,
+    ].filter((v) => v !== undefined));
+    for (let i = 0; i < opList.fnArray.length; i++) {
+      if (imgOps.has(opList.fnArray[i])) return true;
+    }
+  } catch {}
+  return false;
+}
+
+function createTesseractLogger(onProgress, signal, labelPrefix = '') {
+  return (m) => {
+    if (signal?.aborted) return;
+    const p = Number.isFinite(m.progress) ? Math.round(m.progress * 100) : 0;
+    const statusMap = {
+      'loading tesseract core': L('Đang nạp lõi WASM…', 'Loading WASM core…'),
+      'initializing tesseract': L('Đang khởi tạo…', 'Initializing…'),
+      'loading language traineddata': L('Đang tải gói ngôn ngữ OCR…', 'Downloading OCR language pack…'),
+      'initializing api': L('Đang chuẩn bị nhận dạng…', 'Preparing recognizer…'),
+      'recognizing text': `${labelPrefix}${L(`Đang trích xuất chữ (${p}%)…`, `Recognizing text (${p}%)…`)}`,
+    };
+    onProgress?.({
+      stage: statusMap[m.status] || m.status || 'OCR…',
+      pct: m.status === 'recognizing text' ? Math.max(20, p) : Math.max(10, Math.round(p * 0.2)),
+    });
+  };
+}
+
+// ==========================================================================
+// 1. Single Image OCR
+// ==========================================================================
+
 export async function runOcrOnBlob(blob, { lang = 'vie+eng', onProgress = null, signal = null } = {}) {
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   onProgress?.({ stage: L('Đang tối ưu ảnh cho OCR…', 'Preparing image for OCR…'), pct: 8 });
   const prepped = await preprocessImageForOcr(blob);
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
-  onProgress?.({ stage: L('Đang nạp bộ máy Tesseract WASM…', 'Loading Tesseract WASM…'), pct: 15 });
+  onProgress?.({ stage: L('Đang nạp bộ máy Tesseract WASM…', 'Loading Tesseract WASM…'), pct: 14 });
   const { createWorker } = await import('tesseract.js');
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
@@ -94,21 +199,7 @@ export async function runOcrOnBlob(blob, { lang = 'vie+eng', onProgress = null, 
   Thumbnails.setThumbQueuePaused(true);
   try {
     worker = await createWorker(lang, 1, {
-      logger: (m) => {
-        if (signal?.aborted) return;
-        const p = Number.isFinite(m.progress) ? Math.round(m.progress * 100) : 0;
-        const statusMap = {
-          'loading tesseract core': L('Đang nạp lõi WASM…', 'Loading WASM core…'),
-          'initializing tesseract': L('Đang khởi tạo…', 'Initializing…'),
-          'loading language traineddata': L('Đang tải gói ngôn ngữ OCR…', 'Downloading OCR language pack…'),
-          'initializing api': L('Đang chuẩn bị nhận dạng…', 'Preparing recognizer…'),
-          'recognizing text': L(`Đang trích xuất chữ (${p}%)…`, `Recognizing text (${p}%)…`),
-        };
-        onProgress?.({
-          stage: statusMap[m.status] || m.status || 'OCR…',
-          pct: m.status === 'recognizing text' ? Math.max(25, p) : Math.max(15, Math.round(p * 0.25)),
-        });
-      },
+      logger: createTesseractLogger(onProgress, signal),
     });
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
@@ -126,16 +217,159 @@ export async function runOcrOnBlob(blob, { lang = 'vie+eng', onProgress = null, 
   }
 }
 
+// ==========================================================================
+// 2. PDF Multi-Page OCR (Scanned Pages + Pages with Embedded Images!)
+// ==========================================================================
+
 /**
- * Open 1-tap Image OCR Sheet with Copy, Auto-Index to Deep Search, Save .TXT, & QR.
+ * Run OCR across selected pages of a PDF using ONE reused Tesseract Worker.
+ * mode:
+ *   - 'smart'    : OCR pages that have embedded images OR < 40 chars of text; keep native text on pure-text pages
+ *   - 'all'      : OCR every selected page
+ *   - 'scanOnly' : OCR only pages with < 40 chars of native text
  */
+export async function runOcrOnPdfBlob(blob, {
+  lang = 'vie+eng',
+  pageRange = '',
+  mode = 'smart',
+  onProgress = null,
+  signal = null,
+} = {}) {
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  onProgress?.({ stage: L('Đang mở tài liệu PDF…', 'Opening PDF…'), pct: 5 });
+
+  const pdfjs = await import('pdfjs-dist');
+  pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+  let pdfDoc = null;
+  let worker = null;
+  const onAbort = () => {
+    try { worker?.terminate(); } catch {}
+    worker = null;
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  Thumbnails.setThumbQueuePaused(true);
+
+  try {
+    const ab = await blob.arrayBuffer();
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    pdfDoc = await pdfjs.getDocument({ data: new Uint8Array(ab), isEvalSupported: false }).promise;
+
+    const totalPages = pdfDoc.numPages || 0;
+    const selectedPages = parsePageRange(pageRange, totalPages, MAX_PDF_OCR_PAGES);
+    if (selectedPages.length === 0) {
+      throw new Error(L('Khoảng trang không hợp lệ', 'Invalid page range'));
+    }
+
+    const pageEntries = [];
+    let ocrPagesCount = 0;
+    let confSum = 0;
+    let confN = 0;
+
+    const ensureWorker = async () => {
+      if (worker) return worker;
+      onProgress?.({ stage: L('Đang nạp Tesseract WASM & gói ngôn ngữ…', 'Loading Tesseract WASM & language pack…'), pct: 12 });
+      const { createWorker } = await import('tesseract.js');
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      worker = await createWorker(lang, 1, {
+        logger: createTesseractLogger(onProgress, signal),
+      });
+      return worker;
+    };
+
+    for (let idx = 0; idx < selectedPages.length; idx++) {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      const pNum = selectedPages[idx];
+      const basePct = Math.round(15 + (idx / selectedPages.length) * 80);
+      onProgress?.({
+        stage: L(`Đang kiểm tra trang ${pNum} (${idx + 1}/${selectedPages.length})…`, `Inspecting page ${pNum} (${idx + 1}/${selectedPages.length})…`),
+        pct: basePct,
+      });
+
+      const page = await pdfDoc.getPage(pNum);
+      try {
+        const textContent = await page.getTextContent();
+        const nativeText = textContent.items.map((it) => it.str || '').join(' ').replace(/\s+/g, ' ').trim();
+        const isScan = nativeText.length < 40;
+        let shouldOcr = mode === 'all' || isScan;
+        if (!shouldOcr && mode === 'smart') {
+          shouldOcr = await pageHasEmbeddedImages(page, pdfjs);
+        }
+
+        let finalPageText = nativeText;
+        if (shouldOcr) {
+          onProgress?.({
+            stage: L(`Đang quét OCR trang ${pNum} (${idx + 1}/${selectedPages.length})…`, `Running OCR on page ${pNum} (${idx + 1}/${selectedPages.length})…`),
+            pct: basePct,
+          });
+          const pageBlob = await renderPdfPageToOcrBlob(page);
+          if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+          const w = await ensureWorker();
+          if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+          const { data } = await w.recognize(pageBlob);
+          const ocrTxt = String(data?.text || '').replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+          ocrPagesCount += 1;
+          if (Number.isFinite(data?.confidence) && ocrTxt) {
+            confSum += data.confidence;
+            confN += 1;
+          }
+          if (ocrTxt) {
+            // For scan pages use OCR text directly; for mixed pages keep native text + OCR text
+            finalPageText = isScan ? ocrTxt : (nativeText ? `${nativeText}\n\n[OCR]\n${ocrTxt}` : ocrTxt);
+          }
+        }
+
+        if (finalPageText) {
+          pageEntries.push({ page: pNum, text: finalPageText, ocrUsed: shouldOcr });
+        }
+      } finally {
+        try { page.cleanup(); } catch {}
+      }
+
+      // Yield briefly to keep iOS UI responsive & allow GC between pages
+      if (idx < selectedPages.length - 1) {
+        await new Promise((r) => setTimeout(r, 80));
+      }
+    }
+
+    const combinedText = pageEntries
+      .map((e) => `--- ${L(`Trang ${e.page}`, `Page ${e.page}`)} ---\n${e.text}`)
+      .join('\n\n');
+
+    return {
+      text: combinedText,
+      pageEntries,
+      totalPages,
+      processedCount: selectedPages.length,
+      ocrPagesCount,
+      confidence: confN > 0 ? Math.round(confSum / confN) : 0,
+    };
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    Thumbnails.setThumbQueuePaused(false);
+    try { await worker?.terminate(); } catch {}
+    try { await pdfDoc?.destroy(); } catch {}
+    worker = null;
+    pdfDoc = null;
+  }
+}
+
+// ==========================================================================
+// 3. Unified OCR Sheet (Works for BOTH Images & PDFs!)
+// ==========================================================================
+
 export function openOcrSheet(item, { onIndexed = null } = {}) {
   if (!item || item.type !== 'file') return;
+  const isPdf = getFileCategory(item) === 'pdf';
   let abortCtrl = null;
   let extractedText = item.aiMeta?.ocrText || '';
+  const cachedPages = Thumbnails.getCachedThumbSync(item)?.pageCount || 0;
+  const defaultRange = cachedPages > MAX_PDF_OCR_PAGES ? `1-${MAX_PDF_OCR_PAGES}` : (cachedPages > 0 ? `1-${cachedPages}` : `1-${MAX_PDF_OCR_PAGES}`);
 
   openSheet({
-    title: L('OCR — Trích xuất chữ từ ảnh', 'OCR — Extract Text from Image'),
+    title: isPdf
+      ? L('OCR PDF — Quét chữ từ trang & ảnh trong PDF', 'PDF OCR — Scan Pages & Embedded Images')
+      : L('OCR — Trích xuất chữ từ ảnh', 'OCR — Extract Text from Image'),
     bodyHtml: `
       <div class="ocr-controls">
         <label class="form-label" for="ocr-lang" style="margin:0;">${escapeHtml(L('Ngôn ngữ nhận dạng', 'OCR Language'))}</label>
@@ -146,9 +380,28 @@ export function openOcrSheet(item, { onIndexed = null } = {}) {
         </select>
       </div>
 
-      <label class="ai-org-tag-opt" style="margin:8px 0 10px;">
+      ${isPdf ? `
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px;">
+          <div class="form-group" style="margin:0;">
+            <label class="form-label" for="ocr-pdf-mode">${escapeHtml(L('Chế độ quét PDF', 'PDF Scan Mode'))}</label>
+            <select id="ocr-pdf-mode" class="form-input" style="height:36px;">
+              <option value="smart" selected>${escapeHtml(L('Thông minh (Trang scan / có ảnh)', 'Smart (Scan / has images)'))}</option>
+              <option value="all">${escapeHtml(L('Quét OCR tất cả trang', 'OCR every selected page'))}</option>
+              <option value="scanOnly">${escapeHtml(L('Chỉ trang scan không có chữ', 'Scanned pages only'))}</option>
+            </select>
+          </div>
+          <div class="form-group" style="margin:0;">
+            <label class="form-label" for="ocr-pdf-range">${escapeHtml(L(`Trang (tối đa ${MAX_PDF_OCR_PAGES}/đợt)`, `Pages (max ${MAX_PDF_OCR_PAGES}/run)`))}</label>
+            <input id="ocr-pdf-range" class="form-input" style="height:36px;" value="${escapeHtml(defaultRange)}" placeholder="1-10" />
+          </div>
+        </div>
+      ` : ''}
+
+      <label class="ai-org-tag-opt" style="margin:10px 0;">
         <input type="checkbox" id="ocr-auto-index" checked />
-        <span>${escapeHtml(L('Tự động đẩy văn bản OCR vào bộ tìm kiếm sâu', 'Automatically index OCR text for Deep Search'))}</span>
+        <span>${escapeHtml(isPdf
+          ? L('Tự động lưu kết quả vào Tìm kiếm sâu (kèm đúng số trang)', 'Automatically save into Deep Search (with exact page numbers)')
+          : L('Tự động đẩy văn bản OCR vào bộ tìm kiếm sâu', 'Automatically index OCR text for Deep Search'))}</span>
       </label>
 
       <div id="ocr-progress-wrap" class="ai-progress-wrap" style="display:none;">
@@ -164,7 +417,9 @@ export function openOcrSheet(item, { onIndexed = null } = {}) {
           <label class="form-label" for="ocr-output" style="margin:0;">${escapeHtml(L('Văn bản trích xuất', 'Extracted Text'))}</label>
           <span class="qr-counter" id="ocr-conf"></span>
         </div>
-        <textarea id="ocr-output" class="form-input" rows="8" placeholder="${escapeHtml(L('Bấm "Bắt đầu OCR" để quét chữ từ ảnh…', 'Tap "Start OCR" to scan text from this image…'))}">${escapeHtml(extractedText)}</textarea>
+        <textarea id="ocr-output" class="form-input" rows="8" placeholder="${escapeHtml(isPdf
+          ? L('Bấm "Bắt đầu OCR" để quét chữ từ các trang scan & ảnh nhúng trong PDF…', 'Tap "Start OCR" to scan text from scanned pages & images inside this PDF…')
+          : L('Bấm "Bắt đầu OCR" để quét chữ từ ảnh…', 'Tap "Start OCR" to scan text from this image…'))}">${escapeHtml(extractedText)}</textarea>
       </div>
 
       <div class="ai-meta-actions" id="ocr-result-actions" style="${extractedText ? '' : 'display:none;'}">
@@ -197,7 +452,7 @@ export function openOcrSheet(item, { onIndexed = null } = {}) {
       startBtn.addEventListener('click', async () => {
         const blob = await Storage.getBlob(item);
         if (!blob) {
-          showToast(L('Không đọc được ảnh', 'Could not read image'), 'error');
+          showToast(L('Không đọc được tệp', 'Could not read file'), 'error');
           return;
         }
         abortCtrl = new AbortController();
@@ -206,36 +461,75 @@ export function openOcrSheet(item, { onIndexed = null } = {}) {
         fillEl.style.width = '5%';
 
         try {
-          const res = await runOcrOnBlob(blob, {
-            lang: langSel.value,
-            signal: abortCtrl.signal,
-            onProgress: ({ stage, pct }) => {
-              stageEl.textContent = stage;
-              fillEl.style.width = `${Math.max(5, Math.min(100, pct))}%`;
-            },
-          });
+          if (isPdf) {
+            const pdfMode = backdrop.querySelector('#ocr-pdf-mode')?.value || 'smart';
+            const pdfRange = backdrop.querySelector('#ocr-pdf-range')?.value || '';
+            const res = await runOcrOnPdfBlob(blob, {
+              lang: langSel.value,
+              mode: pdfMode,
+              pageRange: pdfRange,
+              signal: abortCtrl.signal,
+              onProgress: ({ stage, pct }) => {
+                stageEl.textContent = stage;
+                fillEl.style.width = `${Math.max(5, Math.min(100, pct))}%`;
+              },
+            });
 
-          extractedText = res.text;
-          outEl.value = extractedText;
-          confEl.textContent = res.confidence ? `${L('Độ tin cậy', 'Confidence')}: ${res.confidence}%` : '';
-          actionsEl.style.display = extractedText ? '' : 'none';
-          progWrap.style.display = 'none';
+            extractedText = res.text;
+            outEl.value = extractedText;
+            confEl.textContent = L(
+              `${res.processedCount}/${res.totalPages} trang (OCR ${res.ocrPagesCount} trang)${res.confidence ? ` • ${res.confidence}%` : ''}`,
+              `${res.processedCount}/${res.totalPages} pages (${res.ocrPagesCount} OCR'd)${res.confidence ? ` • ${res.confidence}%` : ''}`
+            );
+            actionsEl.style.display = extractedText ? '' : 'none';
+            progWrap.style.display = 'none';
 
-          if (!extractedText) {
-            showToast(L('Không phát hiện văn bản rõ nét trong ảnh', 'No clear text detected in image'));
-          } else {
-            if (autoIdx.checked) {
-              await SearchEngine.addOcrTextToIndex(item, extractedText);
-              // Also persist OCR snippet into item.aiMeta for instant display & local search
-              const nextMeta = {
-                ...(item.aiMeta || { v: 1, engine: 'local', updatedAt: item.updatedAt, summary: extractedText.slice(0, 160), keywords: [], category: L('Ảnh OCR', 'OCR Image'), suggestedFolder: L('Tài liệu quét', 'Scanned Docs'), suggestedTag: null }),
-                ocrText: extractedText.slice(0, 800),
-                analyzedAt: Date.now(),
-              };
-              await Storage.updateItemAiMeta(item.id, nextMeta);
-              if (typeof onIndexed === 'function') await onIndexed();
+            if (!extractedText) {
+              showToast(L('Không phát hiện văn bản rõ nét trong các trang đã chọn', 'No clear text found in selected pages'));
+            } else {
+              if (autoIdx.checked && res.pageEntries.length > 0) {
+                await SearchEngine.addPdfOcrPagesToIndex(item, res.pageEntries);
+                const nextMeta = {
+                  ...(item.aiMeta || { v: 1, engine: 'local', updatedAt: item.updatedAt, summary: extractedText.slice(0, 160), keywords: [], category: 'PDF OCR', suggestedFolder: L('Tài liệu PDF', 'PDF Documents'), suggestedTag: null }),
+                  ocrText: extractedText.slice(0, 900),
+                  analyzedAt: Date.now(),
+                };
+                await Storage.updateItemAiMeta(item.id, nextMeta);
+                if (typeof onIndexed === 'function') await onIndexed();
+              }
+              showToast(L(`Đã quét xong ${res.processedCount} trang PDF!`, `Finished OCR on ${res.processedCount} PDF page(s)!`), 'success');
             }
-            showToast(L('Đã trích xuất chữ thành công!', 'Text extracted successfully!'), 'success');
+          } else {
+            const res = await runOcrOnBlob(blob, {
+              lang: langSel.value,
+              signal: abortCtrl.signal,
+              onProgress: ({ stage, pct }) => {
+                stageEl.textContent = stage;
+                fillEl.style.width = `${Math.max(5, Math.min(100, pct))}%`;
+              },
+            });
+
+            extractedText = res.text;
+            outEl.value = extractedText;
+            confEl.textContent = res.confidence ? `${L('Độ tin cậy', 'Confidence')}: ${res.confidence}%` : '';
+            actionsEl.style.display = extractedText ? '' : 'none';
+            progWrap.style.display = 'none';
+
+            if (!extractedText) {
+              showToast(L('Không phát hiện văn bản rõ nét trong ảnh', 'No clear text detected in image'));
+            } else {
+              if (autoIdx.checked) {
+                await SearchEngine.addOcrTextToIndex(item, extractedText);
+                const nextMeta = {
+                  ...(item.aiMeta || { v: 1, engine: 'local', updatedAt: item.updatedAt, summary: extractedText.slice(0, 160), keywords: [], category: L('Ảnh OCR', 'OCR Image'), suggestedFolder: L('Tài liệu quét', 'Scanned Docs'), suggestedTag: null }),
+                  ocrText: extractedText.slice(0, 800),
+                  analyzedAt: Date.now(),
+                };
+                await Storage.updateItemAiMeta(item.id, nextMeta);
+                if (typeof onIndexed === 'function') await onIndexed();
+              }
+              showToast(L('Đã trích xuất chữ thành công!', 'Text extracted successfully!'), 'success');
+            }
           }
         } catch (err) {
           progWrap.style.display = 'none';

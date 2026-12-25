@@ -1423,8 +1423,8 @@ function renderToolsTab(container) {
       <button type="button" class="tool-card" id="tool-ocr">
         <div class="tool-icon" style="background:rgba(16,185,129,0.14);color:#059669;">${Icons.scanText(20)}</div>
         <div class="tool-body">
-          <div class="tool-title">${escapeHtml(L('OCR — Trích xuất chữ từ ảnh', 'Image OCR (Tesseract WASM)'))}</div>
-          <div class="tool-desc">${escapeHtml(L('Quét chữ Tiếng Việt & Anh từ ảnh chụp màn hình/tài liệu và đẩy vào tìm kiếm', 'Scan Vietnamese & English text from screenshots/docs and index it'))}</div>
+          <div class="tool-title">${escapeHtml(L('OCR — Trích xuất chữ từ Ảnh & PDF', 'OCR — Images & Scanned PDFs'))}</div>
+          <div class="tool-desc">${escapeHtml(L('Quét chữ Tiếng Việt & Anh từ ảnh chụp, PDF scan hoặc ảnh nhúng trong PDF và đẩy vào tìm kiếm', 'Scan Vietnamese & English text from images, scanned PDFs, or embedded PDF images'))}</div>
         </div>
         ${Icons.chevronRight(16)}
       </button>
@@ -1653,7 +1653,7 @@ function renderManageTab(container) {
     <div class="info-callout">
       ${t('iosNoteHtml')}
       <div style="margin-top:6px;font-size:11.5px;opacity:0.85;">
-        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v2.0.0
+        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v2.0.1
       </div>
     </div>
   `;
@@ -1893,6 +1893,7 @@ function openItemActionSheet(item, { inViewer = false } = {}) {
       primaryGroup.push({ label: t('actOptimizeImg'), icon: Icons.sparkles(18), onClick: () => openImageOptimizerSheet(item) });
     }
     if (cat === 'pdf') {
+      primaryGroup.push({ label: L('OCR — Quét chữ từ trang & ảnh PDF', 'OCR — Scan PDF pages & images'), icon: Icons.scanText(18), onClick: () => Ocr.openOcrSheet(item, { onIndexed: () => refreshData() }) });
       primaryGroup.push({ label: L('PDF Studio: Xoay / Tách / Xóa trang', 'PDF Studio: Rotate / Split / Delete'), icon: Icons.pdf(18), onClick: () => PdfStudio.openPdfPageEditorSheet({ item, onDone: () => refreshData() }) });
     }
     if (cat === 'video') {
@@ -3210,14 +3211,14 @@ function openFilePickerForTool({ title, items, emptyMsg, onPick }) {
 }
 
 function openOcrPickerSheet() {
-  const imgs = state.allItems
-    .filter((i) => !i.trashed && i.type === 'file' && getFileCategory(i) === 'image')
+  const targets = state.allItems
+    .filter((i) => !i.trashed && i.type === 'file' && ['image', 'pdf'].includes(getFileCategory(i)))
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   openFilePickerForTool({
-    title: L('Chọn ảnh để trích xuất chữ (OCR)', 'Choose an image for OCR'),
-    items: imgs,
-    emptyMsg: L('Chưa có ảnh nào trong kho để chạy OCR', 'No images in vault for OCR'),
-    onPick: (img) => Ocr.openOcrSheet(img, { onIndexed: () => refreshData() }),
+    title: L('Chọn Ảnh hoặc PDF để quét OCR', 'Choose an Image or PDF for OCR'),
+    items: targets,
+    emptyMsg: L('Chưa có ảnh hoặc tệp PDF nào trong kho để chạy OCR', 'No images or PDFs in vault for OCR'),
+    onPick: (file) => Ocr.openOcrSheet(file, { onIndexed: () => refreshData() }),
   });
 }
 
