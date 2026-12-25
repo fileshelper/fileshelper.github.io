@@ -825,8 +825,8 @@ export async function openImageStudio(item, { onSaved = null } = {}) {
       const ext = exportFormat === 'image/png' ? 'png' : (exportFormat === 'image/webp' ? 'webp' : 'jpg');
       const { base } = splitFilename(item.name);
 
-      if (exportReplace && typeof Storage.replaceFileBlob === 'function') {
-        await Storage.replaceFileBlob(item.id, outBlob, { mimeType: exportFormat });
+      if (exportReplace) {
+        await Storage.updateFileContent(item.id, outBlob);
         showToast(L(`Đã cập nhật ${item.name} (${formatBytes(outBlob.size)})`, `Updated ${item.name} (${formatBytes(outBlob.size)})`), 'success');
       } else {
         const finalName = `${base}-pro.${ext}`;
@@ -1128,8 +1128,11 @@ export async function openImageStudio(item, { onSaved = null } = {}) {
         </div>
       ` : ''}
       <div class="ist-action-row" style="margin-top:8px;justify-content:space-between;">
-        <span class="ist-hint" style="margin:0;">${escapeHtml(L('Tự động xóa EXIF / GPS khi xuất', 'EXIF / GPS stripped on export'))}</span>
-        <button type="button" class="ist-save-btn" id="ist-do-export">${Icons.download(14)} ${escapeHtml(L('Lưu bản mới', 'Save Copy'))}</button>
+        <label class="ai-org-tag-opt" style="margin:0;color:rgba(255,255,255,0.84);">
+          <input type="checkbox" id="ist-exp-replace" ${exportReplace ? 'checked' : ''} />
+          <span>${escapeHtml(L('Ghi đè ảnh gốc (tự xóa EXIF)', 'Overwrite original (strips EXIF)'))}</span>
+        </label>
+        <button type="button" class="ist-save-btn" id="ist-do-export">${Icons.download(14)} ${escapeHtml(exportReplace ? L('Ghi đè ảnh', 'Overwrite') : L('Lưu bản mới', 'Save Copy'))}</button>
       </div>
     `;
     panelEl.querySelector('#ist-exp-fmt').addEventListener('change', (e) => {
@@ -1144,6 +1147,10 @@ export async function openImageStudio(item, { onSaved = null } = {}) {
       exportQuality = Number(e.target.value) / 100;
       const qv = panelEl.querySelector('#ist-exp-qv');
       if (qv) qv.textContent = `${e.target.value}%`;
+    });
+    panelEl.querySelector('#ist-exp-replace').addEventListener('change', (e) => {
+      exportReplace = Boolean(e.target.checked);
+      renderPanel();
     });
     panelEl.querySelector('#ist-do-export').addEventListener('click', performExport);
   }
