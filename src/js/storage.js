@@ -7,10 +7,12 @@ import { getFileCategory, splitFilename } from './i18n.js';
 import { createZipBlob } from './zip.js';
 
 const DB_NAME = 'FilesHelperDB';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_ITEMS = 'items';
 const STORE_BLOBS = 'blobs';
 const STORE_THUMBS = 'thumbnails';
+const STORE_SEARCH = 'search_index';
+const STORE_CHUNKS = 'doc_chunks';
 
 let dbPromise = null;
 let dbInstance = null;
@@ -61,6 +63,13 @@ async function openDB(forceFresh = false) {
         }
         if (!db.objectStoreNames.contains(STORE_THUMBS)) {
           db.createObjectStore(STORE_THUMBS, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_SEARCH)) {
+          db.createObjectStore(STORE_SEARCH, { keyPath: 'key' });
+        }
+        if (!db.objectStoreNames.contains(STORE_CHUNKS)) {
+          const chunkStore = db.createObjectStore(STORE_CHUNKS, { keyPath: 'chunkId' });
+          chunkStore.createIndex('fileId', 'fileId', { unique: false });
         }
       };
       req.onsuccess = () => {
@@ -786,6 +795,68 @@ export async function clearAllAiMeta() {
   return count;
 }
 
+// ==========================================================================
+// Deep Full-Text Search Index & Chunk Storage (IndexedDB v3)
+// ==========================================================================
+
+export async function getSearchSnapshot(key) {
+  try {
+    const rec = await runTx(STORE_SEARCH, 'readonly', (store) => store.get(key));
+    return rec || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function putSearchSnapshot(key, data) {
+  try {
+    await runTx(STORE_SEARCH, 'readwrite', (store) => store.put({ key, ...data }));
+  } catch {}
+}
+
+export async function getFileChunks(fileId) {
+  try {
+    return await runTx(STORE_CHUNKS, 'readonly', (store) => store.index('fileId').getAll(fileId));
+  } catch {
+    return [];
+  }
+}
+
+export async function deleteFileChunks(fileId) {
+  try {
+    const existing = await getFileChunks(fileId);
+    if (!existing.length) return;
+    const db = await openDB();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_CHUNKS, 'readwrite');
+      const store = tx.objectStore(STORE_CHUNKS);
+      for (const ch of existing) store.delete(ch.chunkId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {}
+}
+
+export async function replaceFileChunks(fileId, chunks) {
+  await deleteFileChunks(fileId);
+  if (!chunks || chunks.length === 0) return;
+  const db = await openDB();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_CHUNKS, 'readwrite');
+    const store = tx.objectStore(STORE_CHUNKS);
+    for (const ch of chunks) store.put(ch);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function clearSearchStores() {
+  try {
+    await runTx(STORE_SEARCH, 'readwrite', (store) => store.clear());
+    await runTx(STORE_CHUNKS, 'readwrite', (store) => store.clear());
+  } catch {}
+}
+
 function collectDescendants(all, rootIds) {
   const set = new Set(rootIds);
   let changed = true;
@@ -906,6 +977,7 @@ export async function deleteForever(ids) {
     if (targetSet.has(it.id)) {
       await deleteBlob(it);
       await removeItemMeta(it.id);
+      await deleteFileChunks(it.id);
     }
   }
 }
@@ -916,6 +988,7 @@ export async function emptyTrash() {
   for (const it of trashed) {
     await deleteBlob(it);
     await removeItemMeta(it.id);
+    await deleteFileChunks(it.id);
   }
   return trashed.length;
 }
@@ -926,6 +999,7 @@ export async function resetAllData() {
     await deleteBlob(it);
     await removeItemMeta(it.id);
   }
+  await clearSearchStores();
 }
 
 export async function getStorageStats() {

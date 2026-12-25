@@ -18,6 +18,12 @@ import * as Viewer from './viewer.js';
 import * as Importer from './importer.js';
 import * as Lock from './lock.js';
 import * as AI from './ai.js';
+import * as SearchEngine from './search-engine.js';
+import * as Ocr from './ocr.js';
+import * as PdfStudio from './pdf-studio.js';
+import * as MediaTools from './media-tools.js';
+import * as Metadata from './metadata.js';
+import * as QrTools from './qr-tools.js';
 import * as Hist from './nav-history.js';
 import { initEdgeSwipe } from './gestures.js';
 import { mountVirtualList, destroyAllVirtualLists, VIRTUAL_THRESHOLD } from './virtual-list.js';
@@ -37,6 +43,8 @@ const state = {
   searchQuery: '',
   aiSearch: null,          // { query, engine, ids, reasons, expandedTerms } | null
   aiSearchBusy: false,
+  deepHits: new Map(),     // fileId -> { score, locLabel, page, snippet, hitCount }
+  deepQuery: '',
   tagsOpen: false,
   tagFilter: null,         // null or color tag id
   viewMode: (() => {
@@ -301,7 +309,12 @@ function getVisibleFilesForBrowse() {
       return ordered;
     }
     const scored = active
-      .map((i) => ({ item: i, score: AI.scoreLocalSearch(i, q) }))
+      .map((i) => {
+        const localScore = AI.scoreLocalSearch(i, q);
+        const deep = state.deepQuery === q ? state.deepHits.get(i.id) : null;
+        const deepScore = deep ? Math.round(deep.score * 25) + 45 : 0;
+        return { item: i, score: localScore + deepScore };
+      })
       .filter((x) => x.score > 0)
       .sort((a, b) => b.score - a.score || (b.item.updatedAt || 0) - (a.item.updatedAt || 0));
     return scored.map((x) => x.item);
@@ -367,6 +380,8 @@ function resetTransientUi({ clearSearch }) {
     state.searchOpen = false;
     state.aiSearch = null;
     state.aiSearchBusy = false;
+    state.deepHits = new Map();
+    state.deepQuery = '';
     state.tagFilter = null;
   }
 }
@@ -809,10 +824,32 @@ function renderFilesTab(container) {
   bindItemEvents(region);
   mountItemsCollection(region, items, viewKey, { footer: true });
 
-  // Live search without losing focus
+  // Live search without losing focus (+ async Deep Full-Text Search merge)
   const searchInput = container.querySelector('#fh-search-input');
   const clearBtn = container.querySelector('#btn-clear-search');
   const aiSearchBtn = container.querySelector('#btn-ai-search');
+  let deepTimer = null;
+  const triggerDeepSearch = (rawQ) => {
+    clearTimeout(deepTimer);
+    const q = rawQ.trim();
+    if (q.length < 2) {
+      state.deepHits = new Map();
+      state.deepQuery = '';
+      return;
+    }
+    deepTimer = setTimeout(async () => {
+      try {
+        const hits = await SearchEngine.searchDeepContent(q);
+        if (state.searchQuery.trim() !== q) return;
+        state.deepHits = hits;
+        state.deepQuery = q;
+        const r = document.getElementById('files-region');
+        if (r) {
+          mountItemsCollection(r, getVisibleFilesForBrowse(), currentViewKey(), { footer: true });
+        }
+      } catch {}
+    }, 150);
+  };
   searchInput?.addEventListener('input', (e) => {
     state.searchQuery = e.target.value;
     state.aiSearch = null;
@@ -827,7 +864,11 @@ function renderFilesTab(container) {
     if (r) {
       mountItemsCollection(r, updated, currentViewKey(), { footer: true });
     }
+    triggerDeepSearch(state.searchQuery);
   });
+  if (state.searchQuery.trim().length >= 2 && state.deepQuery !== state.searchQuery.trim()) {
+    triggerDeepSearch(state.searchQuery);
+  }
   searchInput?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && state.searchQuery.trim().length >= 2) {
       e.preventDefault();
@@ -844,6 +885,8 @@ function renderFilesTab(container) {
     state.searchQuery = '';
     state.aiSearch = null;
     state.aiSearchBusy = false;
+    state.deepHits = new Map();
+    state.deepQuery = '';
     render();
     setTimeout(() => document.getElementById('fh-search-input')?.focus(), 30);
   });
@@ -953,7 +996,9 @@ function renderListItem(item) {
   let extraMeta = '';
   if (cat === 'video' && thumb?.duration > 0) extraMeta = `• ${Thumbnails.formatDuration(thumb.duration)}`;
   else if (cat === 'pdf' && thumb?.pageCount > 0) extraMeta = `• ${thumb.pageCount}p`;
-  const aiHint = state.searchQuery.trim()
+  const qTrim = state.searchQuery.trim();
+  const deepHit = qTrim && state.deepQuery === qTrim ? state.deepHits.get(item.id) : null;
+  const aiHint = qTrim
     ? (state.aiSearch?.reasons?.[item.id] || item.aiMeta?.summary || '')
     : '';
   return `
@@ -974,7 +1019,8 @@ function renderListItem(item) {
           <span>${escapeHtml(formatDate(item.updatedAt))}</span>
           ${item.tags && item.tags.length ? `<span class="tag-dots">${renderTagDots(item.tags)}</span>` : ''}
         </div>
-        ${aiHint ? `<div class="file-ai-hint">✦ ${escapeHtml(aiHint)}</div>` : ''}
+        ${deepHit ? `<div class="file-deep-hit"><span class="deep-loc-pill">${escapeHtml(deepHit.locLabel)}</span><span>${escapeHtml(deepHit.snippet)}</span></div>` : ''}
+        ${!deepHit && aiHint ? `<div class="file-ai-hint">✦ ${escapeHtml(aiHint)}</div>` : ''}
       </div>
       ${!state.selectMode ? `
         <button type="button" class="row-more-btn" data-more-id="${item.id}" aria-label="Actions">
@@ -1365,6 +1411,51 @@ function renderToolsTab(container) {
         ${Icons.chevronRight(16)}
       </button>
 
+      <button type="button" class="tool-card" id="tool-deep-search">
+        <div class="tool-icon" style="background:rgba(14,165,233,0.14);color:#0284C7;">${Icons.fileSearch(20)}</div>
+        <div class="tool-body">
+          <div class="tool-title">${escapeHtml(L('Tìm kiếm sâu trong nội dung (Full-text)', 'Deep Full-Text Search Index'))}</div>
+          <div class="tool-desc">${escapeHtml(L('Đánh index nội dung PDF, DOCX, XLSX, EPUB, TXT trong Web Worker và chỉ rõ số trang', 'Index inside PDF, DOCX, XLSX, EPUB, TXT in a Web Worker with page locations'))}</div>
+        </div>
+        ${Icons.chevronRight(16)}
+      </button>
+
+      <button type="button" class="tool-card" id="tool-ocr">
+        <div class="tool-icon" style="background:rgba(16,185,129,0.14);color:#059669;">${Icons.scanText(20)}</div>
+        <div class="tool-body">
+          <div class="tool-title">${escapeHtml(L('OCR — Trích xuất chữ từ ảnh', 'Image OCR (Tesseract WASM)'))}</div>
+          <div class="tool-desc">${escapeHtml(L('Quét chữ Tiếng Việt & Anh từ ảnh chụp màn hình/tài liệu và đẩy vào tìm kiếm', 'Scan Vietnamese & English text from screenshots/docs and index it'))}</div>
+        </div>
+        ${Icons.chevronRight(16)}
+      </button>
+
+      <button type="button" class="tool-card" id="tool-pdf-studio">
+        <div class="tool-icon" style="background:rgba(239,68,68,0.13);color:#DC2626;">${Icons.pdf(20)}</div>
+        <div class="tool-body">
+          <div class="tool-title">${escapeHtml(L('PDF Studio (Gộp / Tách / Xoay / Xóa)', 'PDF Studio (Merge / Split / Rotate)'))}</div>
+          <div class="tool-desc">${escapeHtml(L('Gộp nhiều ảnh hoặc PDF thành 1 tệp, tách trang, xoay hoặc xóa trang trực tiếp', 'Merge images/PDFs into 1 PDF, split, rotate, or delete pages off-thread'))}</div>
+        </div>
+        ${Icons.chevronRight(16)}
+      </button>
+
+      <button type="button" class="tool-card" id="tool-media-ffmpeg">
+        <div class="tool-icon" style="background:rgba(168,85,247,0.14);color:#9333EA;">${Icons.scissors(20)}</div>
+        <div class="tool-body">
+          <div class="tool-title">${escapeHtml(L('Cắt video & Tách âm thanh (FFmpeg)', 'Trim Video & Extract Audio'))}</div>
+          <div class="tool-desc">${escapeHtml(L('Tách MP3/M4A từ video hoặc cắt nhanh đoạn video ngắn chạy 100% trên máy', 'Extract MP3/M4A or fast stream-copy trim locally on iPhone & desktop'))}</div>
+        </div>
+        ${Icons.chevronRight(16)}
+      </button>
+
+      <button type="button" class="tool-card" id="tool-qr">
+        <div class="tool-icon" style="background:rgba(20,184,166,0.14);color:#0D9488;">${Icons.qr(20)}</div>
+        <div class="tool-body">
+          <div class="tool-title">${escapeHtml(L('Tạo mã QR nhanh', 'Quick QR Code Generator'))}</div>
+          <div class="tool-desc">${escapeHtml(L('Sinh mã QR tức thì từ liên kết, ghi chú hoặc đoạn văn bản để chia sẻ/lưu ảnh', 'Generate QR codes from links, notes, or text snippets and save PNG'))}</div>
+        </div>
+        ${Icons.chevronRight(16)}
+      </button>
+
       <button type="button" class="tool-card" id="tool-duplicates">
         <div class="tool-icon" style="background:rgba(255,59,48,0.11);color:#DC2626;">${Icons.layers(20)}</div>
         <div class="tool-body">
@@ -1431,6 +1522,11 @@ function renderToolsTab(container) {
   `;
 
   container.querySelector('#tool-ai').addEventListener('click', openAiStudioSheet);
+  container.querySelector('#tool-deep-search').addEventListener('click', openDeepSearchManagerSheet);
+  container.querySelector('#tool-ocr').addEventListener('click', openOcrPickerSheet);
+  container.querySelector('#tool-pdf-studio').addEventListener('click', openPdfStudioLauncher);
+  container.querySelector('#tool-media-ffmpeg').addEventListener('click', openMediaPickerSheet);
+  container.querySelector('#tool-qr').addEventListener('click', () => QrTools.openQrSheet({ parentFolderId: state.currentFolderId, onSaved: () => refreshData() }));
   container.querySelector('#tool-duplicates').addEventListener('click', openDuplicateFinderSheet);
   container.querySelector('#tool-large').addEventListener('click', openLargeFilesSheet);
   container.querySelector('#tool-batch-rename').addEventListener('click', () => {
@@ -1557,7 +1653,7 @@ function renderManageTab(container) {
     <div class="info-callout">
       ${t('iosNoteHtml')}
       <div style="margin-top:6px;font-size:11.5px;opacity:0.85;">
-        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v1.5.0
+        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v2.0.0
       </div>
     </div>
   `;
@@ -1793,7 +1889,36 @@ function openItemActionSheet(item, { inViewer = false } = {}) {
       }
     }
     if (isImg) {
+      primaryGroup.push({ label: L('OCR — Trích xuất chữ từ ảnh', 'OCR — Extract text'), icon: Icons.scanText(18), onClick: () => Ocr.openOcrSheet(item, { onIndexed: () => refreshData() }) });
       primaryGroup.push({ label: t('actOptimizeImg'), icon: Icons.sparkles(18), onClick: () => openImageOptimizerSheet(item) });
+    }
+    if (cat === 'pdf') {
+      primaryGroup.push({ label: L('PDF Studio: Xoay / Tách / Xóa trang', 'PDF Studio: Rotate / Split / Delete'), icon: Icons.pdf(18), onClick: () => PdfStudio.openPdfPageEditorSheet({ item, onDone: () => refreshData() }) });
+    }
+    if (cat === 'video') {
+      primaryGroup.push({ label: L('Cắt video / Tách âm thanh (MP3/M4A)', 'Trim video / Extract audio'), icon: Icons.scissors(18), onClick: () => MediaTools.openMediaToolsSheet(item, { onDone: () => refreshData() }) });
+    }
+    if (cat === 'audio' && getExtension(item.name) === 'mp3') {
+      primaryGroup.push({
+        label: L('Sửa thẻ bài hát (ID3 Tags)', 'Edit Audio Tags (ID3)'),
+        icon: Icons.edit(18),
+        onClick: async () => {
+          const blob = await Storage.getBlob(item);
+          const id3 = blob ? await Metadata.readAudioId3(blob) : {};
+          Metadata.openId3EditorSheet(item, id3 || {}, () => refreshData());
+        },
+      });
+    }
+    if (editable) {
+      primaryGroup.push({
+        label: L('Tạo mã QR từ nội dung', 'Generate QR from content'),
+        icon: Icons.qr(18),
+        onClick: async () => {
+          const blob = await Storage.getBlob(item);
+          const txt = blob ? await blob.slice(0, 2000).text() : '';
+          QrTools.openQrSheet({ initialText: txt, suggestedName: item.name, parentFolderId: item.parentId ?? null, onSaved: () => refreshData() });
+        },
+      });
     }
     primaryGroup.push({
       label: item.aiMeta?.engine === 'chrome-ai' ? L('Xem / Phân tích lại bằng AI', 'View / Re-analyze with AI') : L('Nhận dạng & tóm tắt bằng AI', 'Recognize & summarize with AI'),
@@ -2404,6 +2529,7 @@ function openItemInfoSheet(item) {
     title: t('actInfo'),
     bodyHtml: `
       ${aiCardHtml}
+      <div id="info-rich-meta"></div>
       <div class="meta-grid">
         <div class="meta-box" style="grid-column:1 / -1;"><div class="meta-k">${escapeHtml(getLang() === 'vi' ? 'Tên mục' : 'Name')}</div><div class="meta-v">${escapeHtml(latest.name)}</div></div>
         <div class="meta-box"><div class="meta-k">${escapeHtml(t('sortSize'))}</div><div class="meta-v">${escapeHtml(latest.type === 'folder' ? t('itemsCount', countFolderChildren(latest.id)) : formatBytes(latest.size))}</div></div>
@@ -2416,7 +2542,31 @@ function openItemInfoSheet(item) {
         ${latest.sha256 ? `<div class="meta-box" style="grid-column:1 / -1;"><div class="meta-k">SHA-256</div><div class="meta-v mono" style="font-size:11.5px;">${escapeHtml(latest.sha256)}</div></div>` : ''}
       </div>
     `,
-    onMount(backdrop, close) {
+    async onMount(backdrop, close) {
+      const richHost = backdrop.querySelector('#info-rich-meta');
+      const cat = getFileCategory(latest);
+      if (latest.type === 'file' && (cat === 'image' || cat === 'audio')) {
+        try {
+          const blob = await Storage.getBlob(latest);
+          if (blob && richHost?.isConnected) {
+            if (cat === 'image') {
+              const exif = await Metadata.readImageExif(blob, latest.name);
+              if (exif && richHost.isConnected) richHost.innerHTML = Metadata.renderExifSectionHtml(exif);
+            } else if (cat === 'audio') {
+              const id3 = await Metadata.readAudioId3(blob);
+              const isMp3 = getExtension(latest.name) === 'mp3';
+              if (id3 && richHost.isConnected) {
+                richHost.innerHTML = Metadata.renderId3SectionHtml(id3, isMp3);
+                richHost.querySelector('#btn-edit-id3')?.addEventListener('click', () => {
+                  close();
+                  setTimeout(() => Metadata.openId3EditorSheet(latest, id3, () => refreshData()), 260);
+                });
+              }
+            }
+          }
+        } catch {}
+      }
+
       backdrop.querySelector('#btn-info-ai-run')?.addEventListener('click', async (e) => {
         const btn = e.currentTarget;
         btn.disabled = true;
@@ -2907,6 +3057,210 @@ function openInstallGuideSheet() {
 }
 
 // ==========================================================================
+// Phase 2-4 Launchers (Deep Search Indexer, OCR Picker, PDF Studio, FFmpeg)
+// ==========================================================================
+
+async function openDeepSearchManagerSheet() {
+  const stats = await SearchEngine.getIndexStats(state.allItems);
+  let abortCtrl = null;
+  let running = false;
+
+  openSheet({
+    title: L('Tìm kiếm sâu trong nội dung (Full-text)', 'Deep Full-Text Search Index'),
+    bodyHtml: `
+      <div class="ai-status-card">
+        <div class="ai-status-top">
+          <span class="ai-badge ready">MiniSearch + Web Worker</span>
+          <span class="ai-count">${escapeHtml(L(`${stats.indexedCount}/${stats.eligibleCount} tài liệu`, `${stats.indexedCount}/${stats.eligibleCount} docs`))}</span>
+        </div>
+        <p class="ai-status-desc">${escapeHtml(L(
+          'Trích xuất toàn văn từ PDF (từng trang), DOCX, XLSX (từng sheet), EPUB, TXT/MD/JSON/CSV và ảnh OCR ngay trong Web Worker. Khi gõ vào ô tìm kiếm, ứng dụng tự hiển thị đúng số trang / đoạn khớp.',
+          'Extracts text from PDF (per page), DOCX, XLSX (per sheet), EPUB, TXT/MD/JSON/CSV, and OCR images inside a Web Worker. Typing in Search immediately highlights exact page/sheet matches.'
+        ))}</p>
+        <div class="ai-status-sub">${escapeHtml(L(`Đang lưu ${stats.totalChunks} đoạn nội dung (${stats.ocrIndexedCount} ảnh OCR) trong IndexedDB`, `Stored ${stats.totalChunks} chunks (${stats.ocrIndexedCount} OCR images) in IndexedDB`))}</div>
+      </div>
+
+      <div id="ds-progress-wrap" class="ai-progress-wrap" style="display:none;">
+        <div class="ai-progress-head">
+          <span id="ds-stage">…</span>
+          <button type="button" class="pill-btn danger" id="ds-stop" style="height:26px;font-size:11.5px;">${escapeHtml(L('Dừng', 'Stop'))}</button>
+        </div>
+        <div class="ai-progress-track"><div class="ai-progress-fill" id="ds-fill" style="width:0%;"></div></div>
+        <div class="ai-progress-file" id="ds-file"></div>
+      </div>
+
+      <div class="ios-card">
+        <button type="button" class="setting-row" id="ds-run">
+          <div class="setting-left">
+            <div class="setting-icon" style="background:rgba(14,165,233,0.14);color:#0284C7;">${Icons.fileSearch(17)}</div>
+            <div>
+              <div class="setting-title">${escapeHtml(L('Đánh index tài liệu mới / chưa quét', 'Index unindexed documents'))}</div>
+              <div class="setting-sub">${escapeHtml(L('Tối đa 30 tệp/đợt trong Web Worker, không gây đơ màn hình', 'Up to 30 files per batch off the main thread'))}</div>
+            </div>
+          </div>
+          <div class="setting-right">${Icons.chevronRight(15)}</div>
+        </button>
+
+        ${stats.totalChunks > 0 ? `
+          <button type="button" class="setting-row" id="ds-clear">
+            <div class="setting-left">
+              <div class="setting-icon" style="background:rgba(255,59,48,0.11);color:#DC2626;">${Icons.trash(17)}</div>
+              <div>
+                <div class="setting-title" style="color:var(--danger);">${escapeHtml(L('Xóa chỉ mục tìm kiếm sâu', 'Clear full-text index'))}</div>
+                <div class="setting-sub">${escapeHtml(L('Chỉ xóa dữ liệu chỉ mục, không xóa tệp gốc', 'Removes search index only; files are untouched'))}</div>
+              </div>
+            </div>
+            <div class="setting-right">${Icons.chevronRight(15)}</div>
+          </button>
+        ` : ''}
+      </div>
+    `,
+    onClose() {
+      abortCtrl?.abort();
+    },
+    onMount(backdrop, close) {
+      const progWrap = backdrop.querySelector('#ds-progress-wrap');
+      const stageEl = backdrop.querySelector('#ds-stage');
+      const fillEl = backdrop.querySelector('#ds-fill');
+      const fileEl = backdrop.querySelector('#ds-file');
+
+      backdrop.querySelector('#ds-stop')?.addEventListener('click', () => abortCtrl?.abort());
+      backdrop.querySelector('#ds-run')?.addEventListener('click', async () => {
+        if (running) return;
+        running = true;
+        abortCtrl = new AbortController();
+        backdrop.querySelectorAll('.setting-row').forEach((b) => { b.disabled = true; });
+        progWrap.style.display = '';
+        fillEl.style.width = '4%';
+        stageEl.textContent = L('Đang chuẩn bị Worker…', 'Starting Worker…');
+
+        try {
+          const res = await SearchEngine.indexVaultFiles(state.allItems, {
+            maxFiles: 30,
+            signal: abortCtrl.signal,
+            onProgress: ({ done, total, currentName }) => {
+              const pct = total > 0 ? Math.round((done / total) * 100) : 100;
+              stageEl.textContent = L(`Đang lập chỉ mục ${done}/${total} tệp…`, `Indexing ${done}/${total} files…`);
+              fillEl.style.width = `${Math.max(4, pct)}%`;
+              fileEl.textContent = currentName || '';
+            },
+          });
+          if (res.total === 0) {
+            showToast(L('Tất cả tài liệu đều đã được đánh index!', 'All documents are already indexed!'), 'success');
+          } else if (res.cancelled) {
+            showToast(L(`Đã dừng sau khi quét ${res.done} tệp`, `Stopped after ${res.done} file(s)`));
+          } else {
+            const extra = res.remaining > 0 ? L(` (còn ${res.remaining} tệp đợt sau)`, ` (${res.remaining} remaining)`) : '';
+            showToast(L(`Đã index ${res.done} tệp (${res.chunksAdded} đoạn)${extra}`, `Indexed ${res.done} file(s) (${res.chunksAdded} chunks)${extra}`), 'success');
+          }
+          close();
+        } catch (err) {
+          if (err?.name !== 'AbortError') showToast(err?.message || 'Indexing failed', 'error');
+        } finally {
+          running = false;
+          abortCtrl = null;
+        }
+      });
+
+      backdrop.querySelector('#ds-clear')?.addEventListener('click', async () => {
+        if (running) return;
+        await SearchEngine.clearFullTextIndex();
+        state.deepHits = new Map();
+        state.deepQuery = '';
+        showToast(L('Đã xóa chỉ mục tìm kiếm sâu', 'Cleared full-text index'), 'success');
+        close();
+      });
+    },
+  });
+}
+
+function openFilePickerForTool({ title, items, emptyMsg, onPick }) {
+  if (items.length === 0) {
+    showToast(emptyMsg);
+    return;
+  }
+  openSheet({
+    title,
+    bodyHtml: `
+      <div class="ios-card">
+        ${items.slice(0, 60).map((it) => `
+          <button type="button" class="setting-row" data-pick-file="${it.id}">
+            <div class="setting-left">
+              <div class="file-thumb ${getFileCategory(it)}" style="width:34px;height:34px;">${categoryIcon(getFileCategory(it), 17)}</div>
+              <div style="min-width:0;">
+                <div class="setting-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(it.name)}</div>
+                <div class="setting-sub">${escapeHtml(formatBytes(it.size))} • ${escapeHtml(formatDate(it.updatedAt))}</div>
+              </div>
+            </div>
+            <div class="setting-right">${Icons.chevronRight(15)}</div>
+          </button>
+        `).join('')}
+      </div>
+    `,
+    onMount(backdrop, close) {
+      backdrop.querySelectorAll('[data-pick-file]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const chosen = state.itemsById.get(btn.dataset.pickFile);
+          close();
+          if (chosen) setTimeout(() => onPick(chosen), 260);
+        });
+      });
+    },
+  });
+}
+
+function openOcrPickerSheet() {
+  const imgs = state.allItems
+    .filter((i) => !i.trashed && i.type === 'file' && getFileCategory(i) === 'image')
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  openFilePickerForTool({
+    title: L('Chọn ảnh để trích xuất chữ (OCR)', 'Choose an image for OCR'),
+    items: imgs,
+    emptyMsg: L('Chưa có ảnh nào trong kho để chạy OCR', 'No images in vault for OCR'),
+    onPick: (img) => Ocr.openOcrSheet(img, { onIndexed: () => refreshData() }),
+  });
+}
+
+function openMediaPickerSheet() {
+  const vids = state.allItems
+    .filter((i) => !i.trashed && i.type === 'file' && getFileCategory(i) === 'video')
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  openFilePickerForTool({
+    title: L('Chọn video để cắt / tách âm thanh', 'Choose a video to trim / extract audio'),
+    items: vids,
+    emptyMsg: L('Chưa có video nào trong kho', 'No videos in your vault'),
+    onPick: (vid) => MediaTools.openMediaToolsSheet(vid, { onDone: () => refreshData() }),
+  });
+}
+
+function openPdfStudioLauncher() {
+  const pdfs = state.allItems
+    .filter((i) => !i.trashed && i.type === 'file' && getFileCategory(i) === 'pdf')
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  openActionSheet(L('PDF Studio', 'PDF Studio'), [[
+    {
+      label: L('Gộp nhiều PDF / Ảnh thành 1 PDF', 'Merge PDFs / Images into 1 PDF'),
+      icon: Icons.layers(18),
+      onClick: () => PdfStudio.openPdfMergeSheet({
+        allItems: state.allItems,
+        parentFolderId: state.currentFolderId,
+        onDone: () => refreshData(),
+      }),
+    },
+    {
+      label: L('Tách, xoay hoặc xóa trang trong 1 tệp PDF', 'Split, rotate, or delete pages in a PDF'),
+      icon: Icons.pdf(18),
+      onClick: () => openFilePickerForTool({
+        title: L('Chọn tệp PDF cần chỉnh sửa', 'Choose a PDF to edit'),
+        items: pdfs,
+        emptyMsg: L('Chưa có tệp PDF nào trong kho', 'No PDF files in your vault'),
+        onPick: (pdf) => PdfStudio.openPdfPageEditorSheet({ item: pdf, onDone: () => refreshData() }),
+      }),
+    },
+  ]]);
+}
+
+// ==========================================================================
 // File Input & Drag-and-Drop Wiring + Boot
 // ==========================================================================
 
@@ -3048,7 +3402,14 @@ async function boot() {
     });
   } catch (_) {}
   // Show the lock screen before any file name is rendered
-  Lock.initLock({ onUnlock: () => render(), onLock: () => AI.releaseResources() });
+  Lock.initLock({
+    onUnlock: () => render(),
+    onLock: () => {
+      AI.releaseResources();
+      SearchEngine.releaseSearchWorker();
+      PdfStudio.releasePdfWorker();
+    },
+  });
   await Storage.initStorage();
   setupInputsAndDrop();
   setupViewer();

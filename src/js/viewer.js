@@ -17,6 +17,12 @@ import { renderMarkdownSafe } from './tools.js';
 import { showToast, openConfirmSheet } from './ui.js';
 import * as Hist from './nav-history.js';
 import { isInEdgeZone } from './gestures.js';
+import { exportTextToPdf } from './export-pdf.js';
+import { openQrSheet } from './qr-tools.js';
+import { mountDocxViewer, mountXlsxViewer, mountEpubViewer } from './office-viewer.js';
+import { openOcrSheet } from './ocr.js';
+import { openPdfPageEditorSheet } from './pdf-studio.js';
+import { openMediaToolsSheet } from './media-tools.js';
 
 const L = (vi, en) => (getLang() === 'vi' ? vi : en);
 const SPEEDS = [1, 1.25, 1.5, 2, 0.75];
@@ -247,7 +253,11 @@ function setThemeColor(color) {
 
 function resolveKind(item) {
   const cat = getFileCategory(item);
-  if (getExtension(item.name) === 'zip') return 'zip';
+  const ext = getExtension(item.name);
+  if (ext === 'zip') return 'zip';
+  if (ext === 'docx') return 'docx';
+  if (ext === 'xlsx') return 'xlsx';
+  if (ext === 'epub') return 'epub';
   if (cat === 'image' || cat === 'video' || cat === 'audio' || cat === 'pdf') return cat;
   if (isEditableText(item)) return 'text';
   return 'other';
@@ -333,6 +343,18 @@ async function mount(item, { siblings, edit }) {
     } else if (kind === 'zip') {
       Thumbnails.setThumbQueuePaused(false);
       await renderZip(body, blob, my);
+    } else if (kind === 'docx') {
+      Thumbnails.setThumbQueuePaused(false);
+      const cleanup = await mountDocxViewer(body, blob, item);
+      if (my === session && typeof cleanup === 'function') current.cleanups.push(cleanup);
+    } else if (kind === 'xlsx') {
+      Thumbnails.setThumbQueuePaused(false);
+      const cleanup = await mountXlsxViewer(body, blob, item);
+      if (my === session && typeof cleanup === 'function') current.cleanups.push(cleanup);
+    } else if (kind === 'epub') {
+      Thumbnails.setThumbQueuePaused(false);
+      const cleanup = await mountEpubViewer(body, blob, item);
+      if (my === session && typeof cleanup === 'function') current.cleanups.push(cleanup);
     } else {
       Thumbnails.setThumbQueuePaused(false);
       renderOther(body);
@@ -373,6 +395,7 @@ function renderBar(item, kind) {
       <div class="vbar-actions">
         ${kind === 'text' ? `<button type="button" class="vbar-pill" id="vw-save" hidden>${escapeHtml(t('save'))}</button>` : ''}
         ${kind === 'zip' ? `<button type="button" class="vbar-pill" id="vw-extract-all" hidden>${escapeHtml(L('Giải nén hết', 'Extract all'))}</button>` : ''}
+        ${kind === 'image' ? `<button type="button" class="vbar-btn" id="vw-ocr" aria-label="OCR" title="${escapeHtml(L('Trích chữ OCR', 'Extract text (OCR)'))}">${Icons.scanText(19)}</button>` : ''}
         <button type="button" class="vbar-btn" id="vw-share" aria-label="${escapeHtml(t('actShare'))}">${Icons.share(20)}</button>
         <button type="button" class="vbar-btn" id="vw-more" aria-label="${escapeHtml(L('Thêm thao tác', 'More actions'))}">${Icons.more(20)}</button>
       </div>
@@ -382,6 +405,9 @@ function renderBar(item, kind) {
 
 function bindBar() {
   root.querySelector('#vw-back').addEventListener('click', closeViewer);
+  root.querySelector('#vw-ocr')?.addEventListener('click', () => {
+    if (current) openOcrSheet(current.item, { onIndexed: () => ctx.refresh() });
+  });
   root.querySelector('#vw-share').addEventListener('click', () => current && ctx.share([current.item]));
   root.querySelector('#vw-more').addEventListener('click', () => current && ctx.openActions(current.item));
 }
@@ -1137,6 +1163,7 @@ function renderTimeMedia(body, blob, kind, my) {
           <button type="button" class="chip-btn" data-act="download">${Icons.download(16)}<span>${escapeHtml(L('Tải xuống', 'Download'))}</span></button>
           <button type="button" class="chip-btn" data-act="speed">${Icons.clock(16)}<span id="vw-speed">1x</span></button>
           <button type="button" class="chip-btn ${item.starred ? 'on' : ''}" data-act="star">${starChipInner(item)}</button>
+          ${isVideo ? `<button type="button" class="chip-btn" data-act="mediaTools">${Icons.scissors(15)}<span>${escapeHtml(L('Cắt / Tách nhạc', 'Trim / Audio'))}</span></button>` : ''}
           <button type="button" class="chip-btn" data-act="info">${Icons.info(16)}<span>${escapeHtml(L('Thông tin', 'Info'))}</span></button>
           <button type="button" class="chip-btn danger" data-act="trash">${Icons.trash(16)}<span>${escapeHtml(t('selDelete'))}</span></button>
         </div>
@@ -1210,6 +1237,7 @@ function renderTimeMedia(body, blob, kind, my) {
         body.querySelector('#vw-speed').textContent = `${SPEEDS[speedIdx]}x`;
         btn.classList.toggle('on', SPEEDS[speedIdx] !== 1);
       } else if (act === 'star') ctx.toggleStar(current.item);
+      else if (act === 'mediaTools') openMediaToolsSheet(current.item, { onDone: () => ctx.refresh() });
       else if (act === 'info') ctx.openInfo(current.item);
       else if (act === 'trash') ctx.trash(current.item);
     });
@@ -1247,7 +1275,16 @@ function renderTimeMedia(body, blob, kind, my) {
 // ==========================================================================
 
 function renderPdf(body, blob, my) {
-  body.innerHTML = `<div class="pdf-pages" id="vw-pdf">${loadingHtml(L('Đang kết xuất trang PDF…', 'Rendering PDF pages…'))}</div>`;
+  body.innerHTML = `
+    <div class="office-toolbar">
+      <span class="office-badge">PDF</span>
+      <button type="button" class="mini-btn" id="vw-pdf-edit">${Icons.edit(13)} ${escapeHtml(L('Xoay / Tách / Xóa trang', 'Rotate / Split / Delete'))}</button>
+    </div>
+    <div class="pdf-pages" id="vw-pdf">${loadingHtml(L('Đang kết xuất trang PDF…', 'Rendering PDF pages…'))}</div>
+  `;
+  body.querySelector('#vw-pdf-edit')?.addEventListener('click', () => {
+    if (current) openPdfPageEditorSheet({ item: current.item, onDone: () => ctx.refresh() });
+  });
   const host = body.querySelector('#vw-pdf');
   Thumbnails.mountPdfViewer(blob, host, {
     scrollRoot: root,
@@ -1302,6 +1339,8 @@ async function renderText(body, blob, my, startInEdit) {
         <button type="button" data-mode="edit">${escapeHtml(L('Sửa', 'Edit'))}</button>
       </div>
       ${isJson ? `<button type="button" class="mini-btn" id="vw-json">{ } ${escapeHtml(L('Định dạng', 'Format'))}</button>` : ''}
+      <button type="button" class="mini-btn" id="vw-export-pdf" title="${escapeHtml(L('Xuất ra PDF', 'Export to PDF'))}">${Icons.printer(13)} PDF</button>
+      <button type="button" class="mini-btn" id="vw-qr" title="${escapeHtml(L('Tạo mã QR từ đoạn bôi đen hoặc toàn tệp', 'QR from selection or file'))}">${Icons.qr(13)} QR</button>
       <span class="text-counter" id="vw-counter"></span>
     </div>
     <div class="text-view ${isMd ? 'markdown-preview' : ''}" id="vw-text-view"></div>
@@ -1357,6 +1396,32 @@ async function renderText(body, blob, my, startInEdit) {
     } catch (err) {
       showToast(`JSON Error: ${err.message}`, 'error');
     }
+  });
+  body.querySelector('#vw-export-pdf')?.addEventListener('click', () => {
+    if (!current) return;
+    exportTextToPdf({
+      title: current.item.name,
+      content: editor.value,
+      mode: isMd ? 'markdown' : 'code',
+    });
+  });
+  body.querySelector('#vw-qr')?.addEventListener('click', () => {
+    if (!current) return;
+    let selected = '';
+    if (mode === 'edit') {
+      const s = editor.selectionStart ?? 0;
+      const e = editor.selectionEnd ?? 0;
+      if (e > s) selected = editor.value.slice(s, e).trim();
+    } else {
+      selected = String(window.getSelection?.()?.toString() || '').trim();
+    }
+    const textForQr = selected || editor.value.trim();
+    openQrSheet({
+      initialText: textForQr,
+      suggestedName: current.item.name,
+      parentFolderId: current.item.parentId ?? null,
+      onSaved: () => ctx.refresh(),
+    });
   });
   saveBtn.addEventListener('click', async () => {
     if (!current) return;

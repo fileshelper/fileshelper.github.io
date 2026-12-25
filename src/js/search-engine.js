@@ -1,0 +1,465 @@
+// ==========================================================================
+// FilesHelper — Deep Full-Text Search Engine (MiniSearch + IndexedDB + Worker)
+//
+// Indexes inside PDF, DOCX, XLSX, EPUB, TXT/MD/JSON/CSV, plus OCR text from
+// images. Persists index snapshot & per-page/sheet chunks in IndexedDB so
+// deep searches return instant results with exact page/sheet & snippet!
+// ==========================================================================
+
+import { getExtension, isEditableText, getLang } from './i18n.js';
+import * as Storage from './storage.js';
+import * as Thumbnails from './thumbnails.js';
+
+const SNAPSHOT_KEY = 'minisearch_v1';
+const INDEXABLE_EXTS = new Set(['pdf', 'docx', 'xlsx', 'epub']);
+const WORKER_IDLE_MS = 30000;
+const FILE_INDEX_TIMEOUT_MS = 30000;
+
+let miniSearchMod = null;
+let indexInstance = null;
+let indexedMeta = {}; // fileId -> { updatedAt, chunkCount, source }
+let loadedPromise = null;
+let worker = null;
+let workerIdleTimer = null;
+let reqCounter = 0;
+const pendingReqs = new Map();
+
+export function normalizeSearchText(str = '') {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'd')
+    .toLowerCase();
+}
+
+function tokenizeVi(text = '') {
+  const norm = normalizeSearchText(text);
+  return norm.split(/[^a-z0-9]+/).filter((t) => t.length >= 1);
+}
+
+const MINISEARCH_OPTS = {
+  fields: ['fileName', 'text', 'loc'],
+  storeFields: ['fileId', 'loc', 'page'],
+  tokenize: tokenizeVi,
+  processTerm: (term) => normalizeSearchText(term) || null,
+  searchOptions: {
+    boost: { fileName: 2.5, text: 1.4 },
+    prefix: true,
+    fuzzy: 0.2,
+    combineWith: 'AND',
+  },
+};
+
+async function getMiniSearchCtor() {
+  if (!miniSearchMod) {
+    const m = await import('minisearch');
+    miniSearchMod = m.default || m;
+  }
+  return miniSearchMod;
+}
+
+export async function ensureSearchIndex() {
+  if (indexInstance) return indexInstance;
+  if (loadedPromise) return loadedPromise;
+
+  loadedPromise = (async () => {
+    const MiniSearch = await getMiniSearchCtor();
+    const saved = await Storage.getSearchSnapshot(SNAPSHOT_KEY);
+    if (saved?.json) {
+      try {
+        indexInstance = MiniSearch.loadJSON(saved.json, MINISEARCH_OPTS);
+        indexedMeta = saved.meta || {};
+        return indexInstance;
+      } catch {}
+    }
+    indexInstance = new MiniSearch(MINISEARCH_OPTS);
+    indexedMeta = {};
+    return indexInstance;
+  })().finally(() => {
+    loadedPromise = null;
+  });
+
+  return loadedPromise;
+}
+
+async function persistSnapshot() {
+  if (!indexInstance) return;
+  try {
+    await Storage.putSearchSnapshot(SNAPSHOT_KEY, {
+      json: JSON.stringify(indexInstance.toJSON()),
+      meta: indexedMeta,
+      savedAt: Date.now(),
+    });
+  } catch {}
+}
+
+export function isDeepIndexable(item) {
+  if (!item || item.type !== 'file' || item.trashed) return false;
+  const ext = getExtension(item.name);
+  return INDEXABLE_EXTS.has(ext) || isEditableText(item);
+}
+
+export async function getIndexStats(allItems = []) {
+  await ensureSearchIndex();
+  const eligible = allItems.filter(isDeepIndexable);
+  let upToDate = 0;
+  for (const it of eligible) {
+    if (indexedMeta[it.id]?.updatedAt === it.updatedAt) upToDate++;
+  }
+  const ocrIndexed = Object.values(indexedMeta).filter((m) => m.source === 'ocr').length;
+  return {
+    eligibleCount: eligible.length,
+    indexedCount: upToDate,
+    ocrIndexedCount: ocrIndexed,
+    totalDocsIndexed: Object.keys(indexedMeta).length,
+    totalChunks: indexInstance ? indexInstance.documentCount : 0,
+  };
+}
+
+// ==========================================================================
+// Dedicated Web Worker lifecycle (auto-terminates after 30s idle)
+// ==========================================================================
+
+function scheduleWorkerTerminate() {
+  if (workerIdleTimer) clearTimeout(workerIdleTimer);
+  workerIdleTimer = setTimeout(() => releaseSearchWorker(), WORKER_IDLE_MS);
+}
+
+export function releaseSearchWorker() {
+  if (workerIdleTimer) {
+    clearTimeout(workerIdleTimer);
+    workerIdleTimer = null;
+  }
+  if (worker) {
+    try { worker.terminate(); } catch {}
+    worker = null;
+  }
+  for (const [, p] of pendingReqs) {
+    p.reject(new DOMException('Worker terminated', 'AbortError'));
+  }
+  pendingReqs.clear();
+}
+
+function getWorker() {
+  if (!worker) {
+    worker = new Worker(new URL('../workers/indexer.worker.js', import.meta.url), { type: 'module' });
+    worker.onmessage = (e) => {
+      const { reqId, ok, chunks, error } = e.data || {};
+      const entry = pendingReqs.get(reqId);
+      if (!entry) return;
+      pendingReqs.delete(reqId);
+      if (ok) entry.resolve(chunks || []);
+      else entry.reject(new Error(error || 'Extraction failed'));
+      scheduleWorkerTerminate();
+    };
+    worker.onerror = (err) => {
+      releaseSearchWorker();
+    };
+  }
+  scheduleWorkerTerminate();
+  return worker;
+}
+
+function extractChunksInWorker(ext, arrayBuffer, signal = null) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const reqId = ++reqCounter;
+    const w = getWorker();
+    const timer = setTimeout(() => {
+      if (pendingReqs.has(reqId)) {
+        pendingReqs.delete(reqId);
+        releaseSearchWorker();
+        reject(new Error('Indexing timed out'));
+      }
+    }, FILE_INDEX_TIMEOUT_MS);
+
+    const onAbort = () => {
+      clearTimeout(timer);
+      pendingReqs.delete(reqId);
+      releaseSearchWorker();
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    pendingReqs.set(reqId, {
+      resolve: (v) => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        resolve(v);
+      },
+      reject: (e) => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        reject(e);
+      },
+    });
+
+    // Zero-copy Transferable ArrayBuffer into Worker
+    w.postMessage({ reqId, ext, buffer: arrayBuffer }, [arrayBuffer]);
+  });
+}
+
+// ==========================================================================
+// Indexing APIs (File extraction + OCR text push + Removal)
+// ==========================================================================
+
+async function replaceFileInIndex(item, chunks, source = 'doc') {
+  const idx = await ensureSearchIndex();
+  // Remove previous chunks for this file if any
+  const prevChunks = await Storage.getFileChunks(item.id);
+  for (const ch of prevChunks) {
+    if (idx.has(ch.chunkId)) {
+      try { idx.discard(ch.chunkId); } catch {}
+    }
+  }
+
+  const storedChunks = chunks
+    .filter((c) => c && c.text && c.text.trim())
+    .map((c, i) => ({
+      chunkId: `${item.id}:${i}`,
+      fileId: item.id,
+      updatedAt: item.updatedAt,
+      loc: c.loc || `#${i + 1}`,
+      page: c.page || (i + 1),
+      text: c.text.trim(),
+    }));
+
+  await Storage.replaceFileChunks(item.id, storedChunks);
+
+  for (const ch of storedChunks) {
+    idx.add({
+      id: ch.chunkId,
+      fileId: item.id,
+      fileName: item.name,
+      loc: ch.loc,
+      page: ch.page,
+      text: ch.text,
+    });
+  }
+
+  indexedMeta[item.id] = {
+    updatedAt: item.updatedAt,
+    chunkCount: storedChunks.length,
+    source,
+  };
+}
+
+export async function indexSingleFile(item, { signal = null } = {}) {
+  if (!isDeepIndexable(item)) return 0;
+  const blob = await Storage.getBlob(item);
+  if (!blob) return 0;
+  // Cap huge files (> 40 MB PDF/Office) for iOS Safari memory safety
+  if (blob.size > 40 * 1024 * 1024) return 0;
+  const ext = getExtension(item.name);
+  const ab = await blob.arrayBuffer();
+  const chunks = await extractChunksInWorker(ext, ab, signal);
+  await replaceFileInIndex(item, chunks, 'doc');
+  await persistSnapshot();
+  return chunks.length;
+}
+
+/**
+ * Push OCR-extracted text from an image directly into MiniSearch + IndexedDB.
+ */
+export async function addOcrTextToIndex(item, ocrText) {
+  if (!item || !ocrText || !ocrText.trim()) return 0;
+  const clean = ocrText.trim();
+  const chunks = [];
+  for (let off = 0, part = 1; off < clean.length; off += 2400, part++) {
+    chunks.push({
+      loc: part === 1 ? 'OCR' : `OCR #${part}`,
+      page: part,
+      text: clean.slice(off, off + 2400),
+    });
+  }
+  await replaceFileInIndex(item, chunks, 'ocr');
+  await persistSnapshot();
+  return chunks.length;
+}
+
+export async function removeFileFromIndex(fileId) {
+  if (!fileId) return;
+  try {
+    const idx = await ensureSearchIndex();
+    const prev = await Storage.getFileChunks(fileId);
+    for (const ch of prev) {
+      if (idx.has(ch.chunkId)) idx.discard(ch.chunkId);
+    }
+    delete indexedMeta[fileId];
+    await Storage.deleteFileChunks(fileId);
+    await persistSnapshot();
+  } catch {}
+}
+
+export async function clearFullTextIndex() {
+  releaseSearchWorker();
+  const MiniSearch = await getMiniSearchCtor();
+  indexInstance = new MiniSearch(MINISEARCH_OPTS);
+  indexedMeta = {};
+  await Storage.clearSearchStores();
+}
+
+export async function indexVaultFiles(allItems, {
+  maxFiles = 30,
+  onProgress = null,
+  signal = null,
+} = {}) {
+  await ensureSearchIndex();
+  const todo = allItems.filter((it) => isDeepIndexable(it) && indexedMeta[it.id]?.updatedAt !== it.updatedAt);
+  const batch = todo.slice(0, maxFiles);
+  const summary = {
+    total: batch.length,
+    remaining: Math.max(0, todo.length - batch.length),
+    done: 0,
+    chunksAdded: 0,
+    cancelled: false,
+  };
+
+  if (batch.length === 0) return summary;
+
+  Thumbnails.setThumbQueuePaused(true);
+  try {
+    for (let i = 0; i < batch.length; i++) {
+      if (signal?.aborted) {
+        summary.cancelled = true;
+        break;
+      }
+      const item = batch[i];
+      onProgress?.({ done: i, total: batch.length, currentName: item.name });
+      try {
+        const blob = await Storage.getBlob(item);
+        if (blob && blob.size <= 40 * 1024 * 1024) {
+          const ab = await blob.arrayBuffer();
+          const chunks = await extractChunksInWorker(getExtension(item.name), ab, signal);
+          await replaceFileInIndex(item, chunks, 'doc');
+          summary.chunksAdded += chunks.length;
+        }
+      } catch (err) {
+        if (err?.name === 'AbortError') {
+          summary.cancelled = true;
+          break;
+        }
+      }
+      summary.done += 1;
+      onProgress?.({ done: summary.done, total: batch.length, currentName: item.name });
+      // Save periodically every 5 files & yield to UI thread
+      if (summary.done % 5 === 0) await persistSnapshot();
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    await persistSnapshot();
+  } finally {
+    Thumbnails.setThumbQueuePaused(false);
+    releaseSearchWorker();
+  }
+
+  return summary;
+}
+
+// ==========================================================================
+// Deep Search Query with Page/Location & Highlighted Snippet
+// ==========================================================================
+
+function buildSnippet(text, query) {
+  if (!text) return '';
+  const terms = tokenizeVi(query);
+  const norm = normalizeSearchText(text);
+  let pos = -1;
+  for (const term of terms) {
+    const idx = norm.indexOf(term);
+    if (idx >= 0) {
+      pos = idx;
+      break;
+    }
+  }
+  const start = pos > 36 ? pos - 36 : 0;
+  const end = Math.min(text.length, start + 140);
+  let snip = text.slice(start, end).replace(/\s+/g, ' ').trim();
+  if (start > 0) snip = '…' + snip;
+  if (end < text.length) snip += '…';
+  return snip;
+}
+
+function formatLocationLabel(loc) {
+  const isVi = getLang() === 'vi';
+  if (!loc) return '';
+  if (/^p\.(\d+)$/.test(loc)) {
+    const n = loc.slice(2);
+    return isVi ? `Trang ${n}` : `Page ${n}`;
+  }
+  if (/^§(\d+)$/.test(loc)) {
+    const n = loc.slice(1);
+    return isVi ? `Đoạn ${n}` : `Section ${n}`;
+  }
+  if (/^Ch\.(\d+)$/.test(loc)) {
+    const n = loc.slice(3);
+    return isVi ? `Chương ${n}` : `Chapter ${n}`;
+  }
+  if (/^L(\d+–\d+)$/.test(loc)) {
+    const r = loc.slice(1);
+    return isVi ? `Dòng ${r}` : `Lines ${r}`;
+  }
+  return loc;
+}
+
+/**
+ * Query MiniSearch across all indexed document chunks & OCR text.
+ * Returns Map<fileId, { score, locLabel, page, snippet, hitCount }>
+ */
+export async function searchDeepContent(query) {
+  const q = String(query || '').trim();
+  if (q.length < 2) return new Map();
+
+  const idx = await ensureSearchIndex();
+  if (idx.documentCount === 0) return new Map();
+
+  let hits = idx.search(q);
+  if (hits.length === 0 && tokenizeVi(q).length >= 2) {
+    // Relax to OR if strict AND yields 0 matches on long multi-word queries
+    hits = idx.search(q, { combineWith: 'OR' });
+  }
+
+  const byFile = new Map();
+  for (const h of hits.slice(0, 80)) {
+    const prev = byFile.get(h.fileId);
+    if (!prev) {
+      byFile.set(h.fileId, {
+        chunkId: h.id,
+        fileId: h.fileId,
+        score: h.score,
+        loc: h.loc,
+        locLabel: formatLocationLabel(h.loc),
+        page: h.page || 1,
+        hitCount: 1,
+        snippet: '',
+      });
+    } else {
+      prev.hitCount += 1;
+      if (h.score > prev.score) {
+        prev.score = h.score;
+        prev.chunkId = h.id;
+        prev.loc = h.loc;
+        prev.locLabel = formatLocationLabel(h.loc);
+        prev.page = h.page || 1;
+      }
+    }
+  }
+
+  // Hydrate top 25 matched chunks with real snippets from IndexedDB
+  const topEntries = Array.from(byFile.values()).sort((a, b) => b.score - a.score).slice(0, 25);
+  await Promise.all(topEntries.map(async (entry) => {
+    const chunks = await Storage.getFileChunks(entry.fileId);
+    const ch = chunks.find((c) => c.chunkId === entry.chunkId) || chunks[0];
+    if (ch?.text) entry.snippet = buildSnippet(ch.text, q);
+  }));
+
+  return byFile;
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') releaseSearchWorker();
+  });
+}
