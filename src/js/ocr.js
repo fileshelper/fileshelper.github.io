@@ -355,6 +355,160 @@ export async function runOcrOnPdfBlob(blob, {
 }
 
 // ==========================================================================
+// 2b. Reusable Batch OCR Session (for Deep Search Indexing)
+//
+// Shares ONE lazily-created Tesseract Worker across multiple images & PDFs
+// so batch indexing stays fast and memory-safe on iOS Safari. If a PDF only
+// contains pure text with no scanned pages or embedded images, Tesseract is
+// never even initialized!
+// ==========================================================================
+
+export function createBatchOcrSession({ lang = 'vie+eng', signal = null } = {}) {
+  let worker = null;
+  let pdfjsMod = null;
+  let activeProgressCb = null;
+  let activeLabelPrefix = '';
+  let disposed = false;
+
+  const onAbort = () => {
+    try { worker?.terminate(); } catch {}
+    worker = null;
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  async function ensurePdfJs() {
+    if (!pdfjsMod) {
+      pdfjsMod = await import('pdfjs-dist');
+      pdfjsMod.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+    }
+    return pdfjsMod;
+  }
+
+  async function ensureWorker() {
+    if (disposed || signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    if (worker) return worker;
+    activeProgressCb?.({ stage: L('Đang nạp Tesseract WASM & gói ngôn ngữ…', 'Loading Tesseract WASM & language pack…'), pct: 12 });
+    const { createWorker } = await import('tesseract.js');
+    if (disposed || signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    worker = await createWorker(lang, 1, {
+      logger: (m) => {
+        if (disposed || signal?.aborted || !activeProgressCb) return;
+        const p = Number.isFinite(m.progress) ? Math.round(m.progress * 100) : 0;
+        const statusMap = {
+          'loading tesseract core': L('Đang nạp lõi WASM…', 'Loading WASM core…'),
+          'initializing tesseract': L('Đang khởi tạo OCR…', 'Initializing OCR…'),
+          'loading language traineddata': L('Đang tải gói ngôn ngữ OCR…', 'Downloading OCR language pack…'),
+          'initializing api': L('Đang chuẩn bị nhận dạng…', 'Preparing recognizer…'),
+          'recognizing text': `${activeLabelPrefix}${L(`Đang OCR (${p}%)…`, `Running OCR (${p}%)…`)}`,
+        };
+        activeProgressCb({
+          stage: statusMap[m.status] || m.status || 'OCR…',
+          pct: p,
+        });
+      },
+    });
+    return worker;
+  }
+
+  async function ocrImageBlob(blob, { onProgress = null } = {}) {
+    if (disposed || signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    activeProgressCb = onProgress;
+    activeLabelPrefix = '';
+    try {
+      onProgress?.({ stage: L('Đang tối ưu ảnh cho OCR…', 'Preparing image for OCR…'), pct: 10 });
+      const prepped = await preprocessImageForOcr(blob);
+      if (disposed || signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      const w = await ensureWorker();
+      if (disposed || signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      const { data } = await w.recognize(prepped);
+      const text = String(data?.text || '').replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+      return {
+        text,
+        confidence: Math.round(data?.confidence || 0),
+      };
+    } finally {
+      activeProgressCb = null;
+      activeLabelPrefix = '';
+    }
+  }
+
+  async function ocrPdfBlobSmart(blob, { mode = 'smart', maxPages = 15, onProgress = null } = {}) {
+    if (disposed || signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    activeProgressCb = onProgress;
+    const pdfjs = await ensurePdfJs();
+    let pdfDoc = null;
+    try {
+      const ab = await blob.arrayBuffer();
+      if (disposed || signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      pdfDoc = await pdfjs.getDocument({ data: new Uint8Array(ab), isEvalSupported: false }).promise;
+
+      const totalPages = pdfDoc.numPages || 0;
+      const limit = Math.min(totalPages, Math.max(1, maxPages));
+      const pageEntries = [];
+      let ocrPagesCount = 0;
+
+      for (let pNum = 1; pNum <= limit; pNum++) {
+        if (disposed || signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        const page = await pdfDoc.getPage(pNum);
+        try {
+          const textContent = await page.getTextContent();
+          const nativeText = textContent.items.map((it) => it.str || '').join(' ').replace(/\s+/g, ' ').trim();
+          const isScan = nativeText.length < 40;
+          let shouldOcr = mode === 'all' || isScan;
+          if (!shouldOcr && mode === 'smart') {
+            shouldOcr = await pageHasEmbeddedImages(page, pdfjs);
+          }
+
+          if (shouldOcr) {
+            activeLabelPrefix = L(`Trang ${pNum}/${limit}: `, `Page ${pNum}/${limit}: `);
+            onProgress?.({
+              stage: L(`Đang OCR trang ${pNum}/${limit}…`, `OCR page ${pNum}/${limit}…`),
+              pct: Math.round((pNum / limit) * 100),
+            });
+            const pageBlob = await renderPdfPageToOcrBlob(page);
+            if (disposed || signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+            const w = await ensureWorker();
+            if (disposed || signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+            const { data } = await w.recognize(pageBlob);
+            const ocrTxt = String(data?.text || '').replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+            ocrPagesCount += 1;
+            if (ocrTxt) {
+              const merged = isScan ? ocrTxt : (nativeText ? `${nativeText}\n\n[OCR]\n${ocrTxt}` : ocrTxt);
+              pageEntries.push({ page: pNum, text: merged, ocrUsed: true });
+            }
+          }
+        } finally {
+          try { page.cleanup(); } catch {}
+        }
+        if (pNum < limit) await new Promise((r) => setTimeout(r, 60));
+      }
+
+      return {
+        pageEntries,
+        ocrPagesCount,
+        totalPages,
+        processedCount: limit,
+      };
+    } finally {
+      activeProgressCb = null;
+      activeLabelPrefix = '';
+      try { await pdfDoc?.destroy(); } catch {}
+      pdfDoc = null;
+    }
+  }
+
+  async function dispose() {
+    disposed = true;
+    activeProgressCb = null;
+    signal?.removeEventListener('abort', onAbort);
+    try { await worker?.terminate(); } catch {}
+    worker = null;
+  }
+
+  return { ocrImageBlob, ocrPdfBlobSmart, dispose };
+}
+
+// ==========================================================================
 // 3. Unified OCR Sheet (Works for BOTH Images & PDFs!)
 // ==========================================================================
 

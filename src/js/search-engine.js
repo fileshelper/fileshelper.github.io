@@ -6,7 +6,7 @@
 // deep searches return instant results with exact page/sheet & snippet!
 // ==========================================================================
 
-import { getExtension, isEditableText, getLang } from './i18n.js';
+import { getExtension, getFileCategory, isEditableText, getLang } from './i18n.js';
 import * as Storage from './storage.js';
 import * as Thumbnails from './thumbnails.js';
 
@@ -99,6 +99,17 @@ export function isDeepIndexable(item) {
   return INDEXABLE_EXTS.has(ext) || isEditableText(item);
 }
 
+export function isOcrImage(item) {
+  if (!item || item.type !== 'file' || item.trashed) return false;
+  if (getFileCategory(item) !== 'image') return false;
+  return getExtension(item.name) !== 'svg';
+}
+
+export function needsOcrIndex(item) {
+  if (!item || item.type !== 'file' || item.trashed) return false;
+  return isOcrImage(item) || getExtension(item.name) === 'pdf';
+}
+
 export async function getIndexStats(allItems = []) {
   await ensureSearchIndex();
   const eligible = allItems.filter(isDeepIndexable);
@@ -106,10 +117,21 @@ export async function getIndexStats(allItems = []) {
   for (const it of eligible) {
     if (indexedMeta[it.id]?.updatedAt === it.updatedAt) upToDate++;
   }
+  const ocrTargets = allItems.filter(needsOcrIndex);
+  let ocrDoneCount = 0;
+  for (const it of ocrTargets) {
+    const m = indexedMeta[it.id];
+    if (m && m.updatedAt === it.updatedAt && (m.ocrDone === true || m.source === 'ocr')) {
+      ocrDoneCount++;
+    }
+  }
   const ocrIndexed = Object.values(indexedMeta).filter((m) => m.source === 'ocr').length;
   return {
     eligibleCount: eligible.length,
     indexedCount: upToDate,
+    ocrEligibleCount: ocrTargets.length,
+    ocrDoneCount,
+    ocrPendingCount: Math.max(0, ocrTargets.length - ocrDoneCount),
     ocrIndexedCount: ocrIndexed,
     totalDocsIndexed: Object.keys(indexedMeta).length,
     totalChunks: indexInstance ? indexInstance.documentCount : 0,
@@ -206,7 +228,7 @@ function extractChunksInWorker(ext, arrayBuffer, signal = null) {
 // Indexing APIs (File extraction + OCR text push + Removal)
 // ==========================================================================
 
-async function replaceFileInIndex(item, chunks, source = 'doc') {
+async function replaceFileInIndex(item, chunks, source = 'doc', ocrDone = true) {
   const idx = await ensureSearchIndex();
   // Remove previous chunks for this file if any
   const prevChunks = await Storage.getFileChunks(item.id);
@@ -244,7 +266,24 @@ async function replaceFileInIndex(item, chunks, source = 'doc') {
     updatedAt: item.updatedAt,
     chunkCount: storedChunks.length,
     source,
+    ocrDone: Boolean(ocrDone),
   };
+}
+
+async function markFileOcrDone(item, fallbackSource = 'ocr') {
+  await ensureSearchIndex();
+  const prev = indexedMeta[item.id];
+  if (prev && prev.updatedAt === item.updatedAt) {
+    indexedMeta[item.id] = { ...prev, ocrDone: true };
+  } else {
+    indexedMeta[item.id] = {
+      updatedAt: item.updatedAt,
+      chunkCount: 0,
+      source: fallbackSource,
+      ocrDone: true,
+    };
+  }
+  await persistSnapshot();
 }
 
 export async function indexSingleFile(item, { signal = null } = {}) {
@@ -256,7 +295,7 @@ export async function indexSingleFile(item, { signal = null } = {}) {
   const ext = getExtension(item.name);
   const ab = await blob.arrayBuffer();
   const chunks = await extractChunksInWorker(ext, ab, signal);
-  await replaceFileInIndex(item, chunks, 'doc');
+  await replaceFileInIndex(item, chunks, 'doc', ext !== 'pdf');
   await persistSnapshot();
   return chunks.length;
 }
@@ -275,7 +314,7 @@ export async function addOcrTextToIndex(item, ocrText) {
       text: clean.slice(off, off + 2400),
     });
   }
-  await replaceFileInIndex(item, chunks, 'ocr');
+  await replaceFileInIndex(item, chunks, 'ocr', true);
   await persistSnapshot();
   return chunks.length;
 }
@@ -306,7 +345,7 @@ export async function addPdfOcrPagesToIndex(item, pageEntries = []) {
 
   const merged = Array.from(byPage.values()).sort((a, b) => a.page - b.page);
   if (merged.length === 0) return 0;
-  await replaceFileInIndex(item, merged, 'ocr');
+  await replaceFileInIndex(item, merged, 'ocr', true);
   await persistSnapshot();
   return merged.length;
 }
@@ -335,37 +374,59 @@ export async function clearFullTextIndex() {
 
 export async function indexVaultFiles(allItems, {
   maxFiles = 30,
+  includeOcr = true,
+  ocrLang = 'vie+eng',
+  maxOcrFiles = 12,
+  maxPdfOcrPages = 15,
   onProgress = null,
   signal = null,
+  _ocrLoader = null,
 } = {}) {
   await ensureSearchIndex();
   const todo = allItems.filter((it) => isDeepIndexable(it) && indexedMeta[it.id]?.updatedAt !== it.updatedAt);
   const batch = todo.slice(0, maxFiles);
+
+  const todoOcr = includeOcr
+    ? allItems.filter((it) => {
+        if (!needsOcrIndex(it)) return false;
+        const m = indexedMeta[it.id];
+        return !(m && m.updatedAt === it.updatedAt && (m.ocrDone === true || m.source === 'ocr'));
+      })
+    : [];
+  const ocrBatch = todoOcr.slice(0, maxOcrFiles);
+
   const summary = {
     total: batch.length,
     remaining: Math.max(0, todo.length - batch.length),
     done: 0,
     chunksAdded: 0,
+    ocrTotal: ocrBatch.length,
+    ocrRemaining: Math.max(0, todoOcr.length - ocrBatch.length),
+    ocrDone: 0,
+    ocrPagesScanned: 0,
+    ocrChunksAdded: 0,
     cancelled: false,
   };
 
-  if (batch.length === 0) return summary;
+  if (batch.length === 0 && ocrBatch.length === 0) return summary;
 
   Thumbnails.setThumbQueuePaused(true);
   try {
+    // ── Phase 1: Fast native text extraction in dedicated Web Worker ──
     for (let i = 0; i < batch.length; i++) {
       if (signal?.aborted) {
         summary.cancelled = true;
         break;
       }
       const item = batch[i];
-      onProgress?.({ done: i, total: batch.length, currentName: item.name });
+      const ext = getExtension(item.name);
+      onProgress?.({ phase: 'text', done: i, total: batch.length, currentName: item.name, detail: '' });
       try {
         const blob = await Storage.getBlob(item);
         if (blob && blob.size <= 40 * 1024 * 1024) {
           const ab = await blob.arrayBuffer();
-          const chunks = await extractChunksInWorker(getExtension(item.name), ab, signal);
-          await replaceFileInIndex(item, chunks, 'doc');
+          const chunks = await extractChunksInWorker(ext, ab, signal);
+          await replaceFileInIndex(item, chunks, 'doc', ext !== 'pdf');
           summary.chunksAdded += chunks.length;
         }
       } catch (err) {
@@ -375,12 +436,104 @@ export async function indexVaultFiles(allItems, {
         }
       }
       summary.done += 1;
-      onProgress?.({ done: summary.done, total: batch.length, currentName: item.name });
-      // Save periodically every 5 files & yield to UI thread
+      onProgress?.({ phase: 'text', done: summary.done, total: batch.length, currentName: item.name, detail: '' });
       if (summary.done % 5 === 0) await persistSnapshot();
       await new Promise((r) => setTimeout(r, 40));
     }
-    await persistSnapshot();
+    if (batch.length > 0) await persistSnapshot();
+    // Free worker PDF.js memory before starting Phase 2 OCR
+    releaseSearchWorker();
+
+    // ── Phase 2: Memory-safe Auto-OCR for images & PDF scanned/image pages ──
+    if (includeOcr && !summary.cancelled && !signal?.aborted && ocrBatch.length > 0) {
+      const OcrMod = _ocrLoader ? await _ocrLoader() : await import('./ocr.js');
+      const session = OcrMod.createBatchOcrSession({ lang: ocrLang, signal });
+      try {
+        for (let i = 0; i < ocrBatch.length; i++) {
+          if (signal?.aborted) {
+            summary.cancelled = true;
+            break;
+          }
+          const item = ocrBatch[i];
+          const isImg = isOcrImage(item);
+          onProgress?.({
+            phase: 'ocr',
+            done: i,
+            total: ocrBatch.length,
+            currentName: item.name,
+            detail: '',
+          });
+
+          try {
+            const blob = await Storage.getBlob(item);
+            if (!blob) {
+              await markFileOcrDone(item, isImg ? 'ocr' : (indexedMeta[item.id]?.source || 'doc'));
+            } else if (isImg) {
+              if (blob.size > 25 * 1024 * 1024) {
+                await markFileOcrDone(item, 'ocr');
+              } else {
+                const res = await session.ocrImageBlob(blob, {
+                  onProgress: ({ stage }) => {
+                    onProgress?.({ phase: 'ocr', done: i, total: ocrBatch.length, currentName: item.name, detail: stage });
+                  },
+                });
+                if (res?.text) {
+                  const added = await addOcrTextToIndex(item, res.text);
+                  summary.ocrChunksAdded += added;
+                  summary.ocrPagesScanned += 1;
+                  try {
+                    if (typeof Storage.updateItemAiMeta === 'function') {
+                      const nextMeta = {
+                        ...(item.aiMeta || { v: 1, engine: 'local', updatedAt: item.updatedAt, summary: res.text.slice(0, 160), keywords: [], category: 'OCR', suggestedFolder: '', suggestedTag: null }),
+                        ocrText: res.text.slice(0, 800),
+                        analyzedAt: Date.now(),
+                      };
+                      await Storage.updateItemAiMeta(item.id, nextMeta);
+                    }
+                  } catch {}
+                } else {
+                  await markFileOcrDone(item, 'ocr');
+                }
+              }
+            } else {
+              // PDF: smart-scan for scanned pages & pages with embedded images
+              if (blob.size > 35 * 1024 * 1024) {
+                await markFileOcrDone(item, indexedMeta[item.id]?.source || 'doc');
+              } else {
+                const res = await session.ocrPdfBlobSmart(blob, {
+                  mode: 'smart',
+                  maxPages: maxPdfOcrPages,
+                  onProgress: ({ stage }) => {
+                    onProgress?.({ phase: 'ocr', done: i, total: ocrBatch.length, currentName: item.name, detail: stage });
+                  },
+                });
+                summary.ocrPagesScanned += res?.ocrPagesCount || 0;
+                if (res?.pageEntries?.length > 0) {
+                  await addPdfOcrPagesToIndex(item, res.pageEntries);
+                  summary.ocrChunksAdded += res.pageEntries.length;
+                } else {
+                  await markFileOcrDone(item, indexedMeta[item.id]?.source || 'doc');
+                }
+              }
+            }
+          } catch (err) {
+            if (err?.name === 'AbortError') {
+              summary.cancelled = true;
+              break;
+            }
+            // Mark failed/corrupt image or PDF done so it doesn't stall future batches
+            await markFileOcrDone(item, isImg ? 'ocr' : (indexedMeta[item.id]?.source || 'doc'));
+          }
+
+          summary.ocrDone += 1;
+          onProgress?.({ phase: 'ocr', done: summary.ocrDone, total: ocrBatch.length, currentName: item.name, detail: '' });
+          // Yield to let iOS Safari GC canvas/WASM buffers between files
+          if (i < ocrBatch.length - 1) await new Promise((r) => setTimeout(r, 100));
+        }
+      } finally {
+        await session.dispose();
+      }
+    }
   } finally {
     Thumbnails.setThumbQueuePaused(false);
     releaseSearchWorker();
