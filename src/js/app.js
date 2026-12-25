@@ -1653,7 +1653,7 @@ function renderManageTab(container) {
     <div class="info-callout">
       ${t('iosNoteHtml')}
       <div style="margin-top:6px;font-size:11.5px;opacity:0.85;">
-        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v2.1.0
+        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v2.2.0
       </div>
     </div>
   `;
@@ -3061,10 +3061,98 @@ function openInstallGuideSheet() {
 // Phase 2-4 Launchers (Deep Search Indexer, OCR Picker, PDF Studio, FFmpeg)
 // ==========================================================================
 
+let bgIndexPanelEl = null;
+
+function initBackgroundIndexFloatingPanel() {
+  SearchEngine.subscribeBackgroundIndex(async (st) => {
+    if (st.running) {
+      if (!bgIndexPanelEl) {
+        bgIndexPanelEl = document.createElement('div');
+        bgIndexPanelEl.id = 'bg-index-panel';
+        bgIndexPanelEl.className = 'import-panel bg-index-panel';
+        bgIndexPanelEl.innerHTML = `
+          <div class="import-panel-row">
+            <span class="spinner small"></span>
+            <div class="import-panel-text" id="bgi-open" role="button" tabindex="0">
+              <div class="import-panel-title" id="bgi-title"></div>
+              <div class="import-panel-sub" id="bgi-sub"></div>
+            </div>
+            <button type="button" class="pill-btn danger" id="bgi-stop" style="height:28px;font-size:11.5px;padding:0 10px;">${escapeHtml(L('Dừng', 'Stop'))}</button>
+          </div>
+          <div class="import-progress"><div class="import-progress-bar" id="bgi-bar"></div></div>
+        `;
+        document.body.appendChild(bgIndexPanelEl);
+        bgIndexPanelEl.querySelector('#bgi-open')?.addEventListener('click', () => openDeepSearchManagerSheet());
+        bgIndexPanelEl.querySelector('#bgi-stop')?.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          SearchEngine.stopBackgroundIndex();
+        });
+      }
+
+      const titleEl = bgIndexPanelEl.querySelector('#bgi-title');
+      const subEl = bgIndexPanelEl.querySelector('#bgi-sub');
+      const barEl = bgIndexPanelEl.querySelector('#bgi-bar');
+      const pct = st.total > 0 ? Math.round((st.done / st.total) * 100) : 8;
+
+      if (titleEl) {
+        titleEl.textContent = st.phase === 'ocr'
+          ? L(`[OCR nền] Đang quét ${st.done}/${st.total || '…'} tệp`, `[BG OCR] Scanning ${st.done}/${st.total || '…'} files`)
+          : L(`[Index nền] Đang quét ${st.done}/${st.total || '…'} tệp`, `[BG Index] Scanning ${st.done}/${st.total || '…'} files`);
+      }
+      if (subEl) {
+        subEl.textContent = st.detail
+          ? `${st.currentName} — ${st.detail}`
+          : (st.currentName || L('Bạn có thể tiếp tục dùng ứng dụng bình thường…', 'You can keep using the app normally…'));
+      }
+      if (barEl) barEl.style.width = `${Math.max(5, Math.min(100, pct))}%`;
+      return;
+    }
+
+    // Finished or stopped
+    if (bgIndexPanelEl) {
+      bgIndexPanelEl.remove();
+      bgIndexPanelEl = null;
+    }
+
+    if (st.eventType === 'error' && st.lastError) {
+      showToast(st.lastError, 'error');
+      return;
+    }
+
+    if (st.eventType === 'done' && st.lastSummary) {
+      const res = st.lastSummary;
+      if (res.ocrDone > 0) await refreshData();
+      if (state.searchQuery && state.searchQuery.trim().length >= 2) {
+        SearchEngine.searchDeepContent(state.searchQuery).then((hits) => {
+          state.deepHits = hits;
+          state.deepQuery = state.searchQuery.trim();
+          render();
+        }).catch(() => {});
+      }
+
+      if (res.total === 0 && res.ocrTotal === 0) {
+        showToast(L('Tất cả tài liệu & ảnh đều đã được đánh index!', 'All documents & images are already indexed!'), 'success');
+      } else if (res.cancelled) {
+        showToast(L(
+          `Đã dừng index nền (đã lưu ${res.done} tài liệu, ${res.ocrDone} tệp OCR)`,
+          `Stopped background index (saved ${res.done} docs, ${res.ocrDone} OCR files)`
+        ));
+      } else {
+        const parts = [];
+        if (res.done > 0) parts.push(L(`${res.done} tài liệu (${res.chunksAdded} đoạn)`, `${res.done} docs (${res.chunksAdded} chunks)`));
+        if (res.ocrDone > 0) parts.push(L(`OCR ${res.ocrDone} tệp (${res.ocrPagesScanned} trang/ảnh)`, `OCR'd ${res.ocrDone} files (${res.ocrPagesScanned} pages/images)`));
+        const remTotal = (res.remaining || 0) + (res.ocrRemaining || 0);
+        const extra = remTotal > 0 ? L(` • còn ${remTotal} tệp đợt sau`, ` • ${remTotal} remaining`) : '';
+        showToast(`${L('Đã index xong', 'Indexed')} ${parts.join(' + ')}${extra}`, 'success');
+      }
+    }
+  });
+}
+
 async function openDeepSearchManagerSheet() {
   const stats = await SearchEngine.getIndexStats(state.allItems);
-  let abortCtrl = null;
-  let running = false;
+  const bgNow = SearchEngine.getBackgroundIndexState();
+  let unsubSheet = null;
 
   openSheet({
     title: L('Tìm kiếm sâu trong nội dung (Full-text)', 'Deep Full-Text Search Index'),
@@ -3078,8 +3166,8 @@ async function openDeepSearchManagerSheet() {
           ))}</span>
         </div>
         <p class="ai-status-desc">${escapeHtml(L(
-          'Trích xuất toàn văn từ PDF (từng trang), DOCX, XLSX (từng sheet), EPUB, TXT/MD/JSON/CSV và tự động OCR ảnh chụp / trang PDF scan hoặc có ảnh nhúng. Khi gõ vào ô tìm kiếm, ứng dụng tự chỉ rõ đúng số trang / đoạn khớp.',
-          'Extracts text from PDF (per page), DOCX, XLSX (per sheet), EPUB, TXT/MD/JSON/CSV and automatically OCRs images & scanned/image PDF pages. Typing in Search immediately highlights exact page/sheet matches.'
+          'Trích xuất toàn văn từ PDF (từng trang), DOCX, XLSX (từng sheet), EPUB, TXT/MD/JSON/CSV và tự động OCR ảnh chụp / trang PDF scan hoặc có ảnh nhúng. Chạy hoàn toàn ở chế độ nền — bạn có thể đóng cửa sổ này và dùng app bình thường.',
+          'Extracts text from PDF (per page), DOCX, XLSX (per sheet), EPUB, TXT/MD/JSON/CSV and automatically OCRs images & scanned/image PDF pages. Runs in the background so you can keep browsing.'
         ))}</p>
         <div class="ai-status-sub">${escapeHtml(L(
           `Đã lưu ${stats.totalChunks} đoạn nội dung • OCR ảnh & PDF: ${stats.ocrDoneCount}/${stats.ocrEligibleCount}${stats.ocrPendingCount > 0 ? ` (còn ${stats.ocrPendingCount} chờ quét)` : ''}`,
@@ -3088,45 +3176,50 @@ async function openDeepSearchManagerSheet() {
       </div>
 
       <label class="ai-org-tag-opt" style="margin:10px 0 8px;">
-        <input type="checkbox" id="ds-include-ocr" checked />
+        <input type="checkbox" id="ds-include-ocr" ${bgNow.includeOcr ? 'checked' : ''} ${bgNow.running ? 'disabled' : ''} />
         <span>${escapeHtml(L(
           'Tự động OCR ảnh & trang PDF scan / có ảnh nhúng khi đánh index',
           'Automatically OCR images & scanned/embedded-image PDF pages during indexing'
         ))}</span>
       </label>
 
-      <div class="ocr-controls" id="ds-ocr-lang-row" style="margin-bottom:10px;">
+      <div class="ocr-controls" id="ds-ocr-lang-row" style="margin-bottom:10px;${bgNow.includeOcr ? '' : 'display:none;'}">
         <label class="form-label" for="ds-ocr-lang" style="margin:0;">${escapeHtml(L('Ngôn ngữ OCR', 'OCR Language'))}</label>
-        <select id="ds-ocr-lang" class="form-input" style="width:auto;min-width:170px;height:34px;">
-          <option value="vie+eng" selected>${escapeHtml(L('Tiếng Việt + Anh', 'Vietnamese + English'))}</option>
-          <option value="vie">${escapeHtml(L('Chỉ Tiếng Việt', 'Vietnamese only'))}</option>
-          <option value="eng">English</option>
+        <select id="ds-ocr-lang" class="form-input" style="width:auto;min-width:170px;height:34px;" ${bgNow.running ? 'disabled' : ''}>
+          <option value="vie+eng" ${bgNow.ocrLang === 'vie+eng' ? 'selected' : ''}>${escapeHtml(L('Tiếng Việt + Anh', 'Vietnamese + English'))}</option>
+          <option value="vie" ${bgNow.ocrLang === 'vie' ? 'selected' : ''}>${escapeHtml(L('Chỉ Tiếng Việt', 'Vietnamese only'))}</option>
+          <option value="eng" ${bgNow.ocrLang === 'eng' ? 'selected' : ''}>English</option>
         </select>
       </div>
 
-      <div id="ds-progress-wrap" class="ai-progress-wrap" style="display:none;">
+      <div id="ds-progress-wrap" class="ai-progress-wrap" style="${bgNow.running ? '' : 'display:none;'}">
         <div class="ai-progress-head">
-          <span id="ds-stage">…</span>
-          <button type="button" class="pill-btn danger" id="ds-stop" style="height:26px;font-size:11.5px;">${escapeHtml(L('Dừng', 'Stop'))}</button>
+          <span id="ds-stage">${escapeHtml(L('Đang chạy nền…', 'Running in background…'))}</span>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="pill-btn subtle" id="ds-minimize" style="height:26px;font-size:11.5px;">${escapeHtml(L('Thu nhỏ', 'Minimize'))}</button>
+            <button type="button" class="pill-btn danger" id="ds-stop" style="height:26px;font-size:11.5px;">${escapeHtml(L('Dừng', 'Stop'))}</button>
+          </div>
         </div>
-        <div class="ai-progress-track"><div class="ai-progress-fill" id="ds-fill" style="width:0%;"></div></div>
+        <div class="ai-progress-track"><div class="ai-progress-fill" id="ds-fill" style="width:8%;"></div></div>
         <div class="ai-progress-file" id="ds-file"></div>
       </div>
 
       <div class="ios-card">
-        <button type="button" class="setting-row" id="ds-run">
+        <button type="button" class="setting-row" id="ds-run" ${bgNow.running ? 'disabled' : ''}>
           <div class="setting-left">
             <div class="setting-icon" style="background:rgba(14,165,233,0.14);color:#0284C7;">${Icons.fileSearch(17)}</div>
             <div>
-              <div class="setting-title">${escapeHtml(L('Đánh index tài liệu mới / chưa quét', 'Index unindexed documents & media'))}</div>
-              <div class="setting-sub">${escapeHtml(L('Tối đa 30 tài liệu + 12 ảnh/PDF OCR mỗi đợt, lưu từng tệp & an toàn RAM iOS', 'Up to 30 docs + 12 OCR images/PDFs per batch; saves incrementally for iOS safety'))}</div>
+              <div class="setting-title">${escapeHtml(bgNow.running
+                ? L('Đang đánh index ở chế độ nền…', 'Indexing in background…')
+                : L('Đánh index chạy nền (tài liệu & OCR)', 'Run background index (docs & OCR)'))}</div>
+              <div class="setting-sub">${escapeHtml(L('Tối đa 30 tài liệu + 12 ảnh/PDF OCR mỗi đợt; bạn vẫn dùng app bình thường', 'Up to 30 docs + 12 OCR files per batch; keeps running while you browse'))}</div>
             </div>
           </div>
           <div class="setting-right">${Icons.chevronRight(15)}</div>
         </button>
 
         ${stats.totalChunks > 0 || stats.totalDocsIndexed > 0 ? `
-          <button type="button" class="setting-row" id="ds-clear">
+          <button type="button" class="setting-row" id="ds-clear" ${bgNow.running ? 'disabled' : ''}>
             <div class="setting-left">
               <div class="setting-icon" style="background:rgba(255,59,48,0.11);color:#DC2626;">${Icons.trash(17)}</div>
               <div>
@@ -3140,7 +3233,9 @@ async function openDeepSearchManagerSheet() {
       </div>
     `,
     onClose() {
-      abortCtrl?.abort();
+      // Closing the sheet NEVER aborts background indexing!
+      unsubSheet?.();
+      unsubSheet = null;
     },
     onMount(backdrop, close) {
       const progWrap = backdrop.querySelector('#ds-progress-wrap');
@@ -3151,84 +3246,54 @@ async function openDeepSearchManagerSheet() {
       const ocrLangEl = backdrop.querySelector('#ds-ocr-lang');
       const ocrLangRow = backdrop.querySelector('#ds-ocr-lang-row');
 
+      const syncSheetWithBg = (st) => {
+        if (!backdrop.isConnected) return;
+        const isRun = Boolean(st.running);
+        progWrap.style.display = isRun ? '' : 'none';
+        backdrop.querySelectorAll('.setting-row').forEach((b) => { b.disabled = isRun; });
+        if (includeOcrEl) includeOcrEl.disabled = isRun;
+        if (ocrLangEl) ocrLangEl.disabled = isRun;
+        if (isRun) {
+          const pct = st.total > 0 ? Math.round((st.done / st.total) * 100) : 8;
+          stageEl.textContent = st.phase === 'ocr'
+            ? L(`[OCR nền] Đang quét ảnh & PDF ${st.done}/${st.total || '…'}…`, `[BG OCR] Scanning images & PDFs ${st.done}/${st.total || '…'}…`)
+            : L(`[Văn bản] Đang lập chỉ mục ${st.done}/${st.total || '…'} tệp…`, `[Text] Indexing ${st.done}/${st.total || '…'} files…`);
+          fillEl.style.width = `${Math.max(5, Math.min(100, pct))}%`;
+          fileEl.textContent = st.detail ? `${st.currentName} — ${st.detail}` : (st.currentName || '');
+        } else if (st.eventType === 'done') {
+          close();
+        }
+      };
+
+      unsubSheet = SearchEngine.subscribeBackgroundIndex(syncSheetWithBg);
+      if (bgNow.running) syncSheetWithBg(bgNow);
+
       includeOcrEl?.addEventListener('change', () => {
         if (ocrLangRow) ocrLangRow.style.display = includeOcrEl.checked ? '' : 'none';
       });
 
-      backdrop.querySelector('#ds-stop')?.addEventListener('click', () => abortCtrl?.abort());
-      backdrop.querySelector('#ds-run')?.addEventListener('click', async () => {
-        if (running) return;
-        running = true;
-        abortCtrl = new AbortController();
+      backdrop.querySelector('#ds-minimize')?.addEventListener('click', close);
+      backdrop.querySelector('#ds-stop')?.addEventListener('click', () => SearchEngine.stopBackgroundIndex());
+
+      backdrop.querySelector('#ds-run')?.addEventListener('click', () => {
+        if (SearchEngine.getBackgroundIndexState().running) return;
         const includeOcr = Boolean(includeOcrEl?.checked);
         const ocrLang = ocrLangEl?.value || 'vie+eng';
 
-        backdrop.querySelectorAll('.setting-row').forEach((b) => { b.disabled = true; });
-        if (includeOcrEl) includeOcrEl.disabled = true;
-        if (ocrLangEl) ocrLangEl.disabled = true;
-        progWrap.style.display = '';
-        fillEl.style.width = '4%';
-        stageEl.textContent = L('Đang chuẩn bị Worker…', 'Starting Worker…');
+        SearchEngine.startBackgroundIndex(state.allItems, {
+          maxFiles: 30,
+          includeOcr,
+          ocrLang,
+          maxOcrFiles: 12,
+          maxPdfOcrPages: 15,
+        }).catch(() => {});
 
-        try {
-          const res = await SearchEngine.indexVaultFiles(state.allItems, {
-            maxFiles: 30,
-            includeOcr,
-            ocrLang,
-            maxOcrFiles: 12,
-            maxPdfOcrPages: 15,
-            signal: abortCtrl.signal,
-            onProgress: ({ phase, done, total, currentName, detail }) => {
-              const pct = total > 0 ? Math.round((done / total) * 100) : 100;
-              if (phase === 'ocr') {
-                stageEl.textContent = L(
-                  `[OCR] Đang quét ảnh & PDF ${done}/${total}…`,
-                  `[OCR] Scanning images & PDFs ${done}/${total}…`
-                );
-                fillEl.style.width = `${Math.max(8, pct)}%`;
-                fileEl.textContent = detail ? `${currentName} — ${detail}` : (currentName || '');
-              } else {
-                stageEl.textContent = L(
-                  `[Văn bản] Đang lập chỉ mục ${done}/${total} tệp…`,
-                  `[Text] Indexing ${done}/${total} files…`
-                );
-                fillEl.style.width = `${Math.max(4, pct)}%`;
-                fileEl.textContent = currentName || '';
-              }
-            },
-          });
-
-          if (res.ocrDone > 0) await refreshData();
-
-          if (res.total === 0 && res.ocrTotal === 0) {
-            showToast(L('Tất cả tài liệu & ảnh đều đã được đánh index!', 'All documents & images are already indexed!'), 'success');
-          } else if (res.cancelled) {
-            showToast(L(
-              `Đã dừng (đã lưu ${res.done} tài liệu, ${res.ocrDone} tệp OCR)`,
-              `Stopped (saved ${res.done} docs, ${res.ocrDone} OCR files)`
-            ));
-          } else {
-            const parts = [];
-            if (res.done > 0) parts.push(L(`${res.done} tài liệu (${res.chunksAdded} đoạn)`, `${res.done} docs (${res.chunksAdded} chunks)`));
-            if (res.ocrDone > 0) parts.push(L(`OCR ${res.ocrDone} tệp (${res.ocrPagesScanned} trang/ảnh)`, `OCR'd ${res.ocrDone} files (${res.ocrPagesScanned} pages/images)`));
-            const remTotal = (res.remaining || 0) + (res.ocrRemaining || 0);
-            const extra = remTotal > 0 ? L(` • còn ${remTotal} tệp đợt sau`, ` • ${remTotal} remaining`) : '';
-            showToast(`${L('Đã index', 'Indexed')} ${parts.join(' + ')}${extra}`, 'success');
-          }
-          close();
-        } catch (err) {
-          if (err?.name !== 'AbortError') showToast(err?.message || 'Indexing failed', 'error');
-        } finally {
-          running = false;
-          abortCtrl = null;
-          backdrop.querySelectorAll('.setting-row').forEach((b) => { b.disabled = false; });
-          if (includeOcrEl) includeOcrEl.disabled = false;
-          if (ocrLangEl) ocrLangEl.disabled = false;
-        }
+        showToast(L('Đang đánh index ở chế độ nền — bạn có thể tiếp tục dùng app!', 'Indexing in background — feel free to keep browsing!'));
+        close();
       });
 
       backdrop.querySelector('#ds-clear')?.addEventListener('click', async () => {
-        if (running) return;
+        if (SearchEngine.getBackgroundIndexState().running) return;
         await SearchEngine.clearFullTextIndex();
         state.deepHits = new Map();
         state.deepQuery = '';
@@ -3471,11 +3536,13 @@ async function boot() {
     onUnlock: () => render(),
     onLock: () => {
       AI.releaseResources();
+      SearchEngine.stopBackgroundIndex();
       SearchEngine.releaseSearchWorker();
       PdfStudio.releasePdfWorker();
     },
   });
   await Storage.initStorage();
+  initBackgroundIndexFloatingPanel();
   setupInputsAndDrop();
   setupViewer();
   await refreshData();

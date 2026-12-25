@@ -378,6 +378,7 @@ export async function indexVaultFiles(allItems, {
   ocrLang = 'vie+eng',
   maxOcrFiles = 12,
   maxPdfOcrPages = 15,
+  pauseThumbnails = false,
   onProgress = null,
   signal = null,
   _ocrLoader = null,
@@ -410,7 +411,7 @@ export async function indexVaultFiles(allItems, {
 
   if (batch.length === 0 && ocrBatch.length === 0) return summary;
 
-  Thumbnails.setThumbQueuePaused(true);
+  if (pauseThumbnails) Thumbnails.setThumbQueuePaused(true);
   try {
     // ── Phase 1: Fast native text extraction in dedicated Web Worker ──
     for (let i = 0; i < batch.length; i++) {
@@ -535,7 +536,7 @@ export async function indexVaultFiles(allItems, {
       }
     }
   } finally {
-    Thumbnails.setThumbQueuePaused(false);
+    if (pauseThumbnails) Thumbnails.setThumbQueuePaused(false);
     releaseSearchWorker();
   }
 
@@ -642,8 +643,127 @@ export async function searchDeepContent(query) {
   return byFile;
 }
 
+// ==========================================================================
+// Non-blocking Background Index Job Manager (singleton)
+// Allows users to browse, view, and search freely while indexing runs!
+// ==========================================================================
+
+const bgListeners = new Set();
+let bgAbortCtrl = null;
+let bgPromise = null;
+let bgState = {
+  running: false,
+  phase: 'text',
+  done: 0,
+  total: 0,
+  currentName: '',
+  detail: '',
+  includeOcr: true,
+  ocrLang: 'vie+eng',
+  lastSummary: null,
+  lastError: null,
+};
+
+function emitBgState(eventType = 'progress') {
+  const snapshot = { ...bgState, eventType };
+  for (const fn of bgListeners) {
+    try { fn(snapshot); } catch {}
+  }
+}
+
+export function getBackgroundIndexState() {
+  return { ...bgState };
+}
+
+export function subscribeBackgroundIndex(listener) {
+  if (typeof listener !== 'function') return () => {};
+  bgListeners.add(listener);
+  return () => bgListeners.delete(listener);
+}
+
+export function stopBackgroundIndex() {
+  if (bgAbortCtrl) {
+    try { bgAbortCtrl.abort(); } catch {}
+  }
+}
+
+export function startBackgroundIndex(allItems, {
+  maxFiles = 30,
+  includeOcr = true,
+  ocrLang = 'vie+eng',
+  maxOcrFiles = 12,
+  maxPdfOcrPages = 15,
+  _ocrLoader = null,
+} = {}) {
+  if (bgState.running && bgPromise) return bgPromise;
+
+  bgAbortCtrl = new AbortController();
+  bgState = {
+    running: true,
+    phase: 'text',
+    done: 0,
+    total: 0,
+    currentName: '',
+    detail: '',
+    includeOcr: Boolean(includeOcr),
+    ocrLang,
+    lastSummary: null,
+    lastError: null,
+  };
+  emitBgState('start');
+
+  bgPromise = indexVaultFiles(allItems, {
+    maxFiles,
+    includeOcr,
+    ocrLang,
+    maxOcrFiles,
+    maxPdfOcrPages,
+    pauseThumbnails: false,
+    signal: bgAbortCtrl.signal,
+    _ocrLoader,
+    onProgress: ({ phase, done, total, currentName, detail }) => {
+      bgState = {
+        ...bgState,
+        phase: phase || 'text',
+        done: done || 0,
+        total: total || 0,
+        currentName: currentName || '',
+        detail: detail || '',
+      };
+      emitBgState('progress');
+    },
+  })
+    .then((summary) => {
+      bgState = {
+        ...bgState,
+        running: false,
+        lastSummary: summary,
+        lastError: null,
+      };
+      emitBgState('done');
+      return summary;
+    })
+    .catch((err) => {
+      const isAbort = err?.name === 'AbortError';
+      bgState = {
+        ...bgState,
+        running: false,
+        lastSummary: null,
+        lastError: isAbort ? null : (err?.message || 'Indexing failed'),
+      };
+      emitBgState(isAbort ? 'done' : 'error');
+      throw err;
+    })
+    .finally(() => {
+      bgAbortCtrl = null;
+      bgPromise = null;
+    });
+
+  return bgPromise;
+}
+
 if (typeof document !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') releaseSearchWorker();
+    if (document.visibilityState === 'hidden' && !bgState.running) releaseSearchWorker();
   });
 }

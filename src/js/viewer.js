@@ -20,7 +20,8 @@ import { isInEdgeZone } from './gestures.js';
 import { exportTextToPdf } from './export-pdf.js';
 import { openQrSheet } from './qr-tools.js';
 import { mountDocxViewer, mountXlsxViewer, mountEpubViewer } from './office-viewer.js';
-import { openOcrSheet } from './ocr.js';
+import { openOcrSheet, runOcrLayoutOnImage, runOcrLayoutOnPdfPage, renderLiveTextOverlay } from './ocr.js';
+import * as SearchEngine from './search-engine.js';
 import { openPdfPageEditorSheet } from './pdf-studio.js';
 import { openMediaToolsSheet } from './media-tools.js';
 
@@ -395,7 +396,7 @@ function renderBar(item, kind) {
       <div class="vbar-actions">
         ${kind === 'text' ? `<button type="button" class="vbar-pill" id="vw-save" hidden>${escapeHtml(t('save'))}</button>` : ''}
         ${kind === 'zip' ? `<button type="button" class="vbar-pill" id="vw-extract-all" hidden>${escapeHtml(L('Giải nén hết', 'Extract all'))}</button>` : ''}
-        ${kind === 'image' ? `<button type="button" class="vbar-btn" id="vw-ocr" aria-label="OCR" title="${escapeHtml(L('Trích chữ OCR', 'Extract text (OCR)'))}">${Icons.scanText(19)}</button>` : ''}
+        ${kind === 'image' ? `<button type="button" class="vbar-btn" id="vw-ocr" aria-label="Live Text OCR" title="${escapeHtml(L('Chọn chữ trực tiếp trên ảnh (Live Text)', 'Live Text OCR on image'))}">${Icons.scanText(19)}</button>` : ''}
         <button type="button" class="vbar-btn" id="vw-share" aria-label="${escapeHtml(t('actShare'))}">${Icons.share(20)}</button>
         <button type="button" class="vbar-btn" id="vw-more" aria-label="${escapeHtml(L('Thêm thao tác', 'More actions'))}">${Icons.more(20)}</button>
       </div>
@@ -406,7 +407,12 @@ function renderBar(item, kind) {
 function bindBar() {
   root.querySelector('#vw-back').addEventListener('click', closeViewer);
   root.querySelector('#vw-ocr')?.addEventListener('click', () => {
-    if (current) openOcrSheet(current.item, { onIndexed: () => ctx.refresh() });
+    if (!current) return;
+    if (typeof current.toggleLiveText === 'function') {
+      current.toggleLiveText();
+    } else {
+      openOcrSheet(current.item, { onIndexed: () => ctx.refresh() });
+    }
   });
   root.querySelector('#vw-share').addEventListener('click', () => current && ctx.share([current.item]));
   root.querySelector('#vw-more').addEventListener('click', () => current && ctx.openActions(current.item));
@@ -695,6 +701,182 @@ function renderImage(body, initialBlob, my) {
   const getCurrBox = () => currSlide.querySelector('.img-zoom-box');
   const getCurrImg = () => currSlide.querySelector('.img-full');
 
+  // ---- Direct Live Text OCR overlay on top of the current image ----
+  const liveTextCache = new Map(); // `${id}:${updatedAt}` -> { text, lines }
+  let liveTextActive = false;
+  let liveTextReadable = false;
+  let liveTextAbort = null;
+  let liveTextHud = null;
+
+  const setOcrBtnActive = (on) => {
+    root?.querySelector('#vw-ocr')?.classList.toggle('active', Boolean(on));
+  };
+
+  const removeLiveTextHud = () => {
+    liveTextHud?.remove();
+    liveTextHud = null;
+  };
+
+  const removeSlideOverlay = (slideEl = currSlide) => {
+    slideEl?.querySelector('.livetext-layer')?.remove();
+  };
+
+  const syncImageLiveTextRect = () => {
+    if (!liveTextActive) return;
+    const it = ctx.getItem(imageIds[idx]);
+    if (!it) return;
+    const cached = liveTextCache.get(`${it.id}:${it.updatedAt}`);
+    if (!cached) return;
+    const box = getCurrBox();
+    const img = getCurrImg();
+    if (!box || !img) return;
+    const bw = box.clientWidth || stage.clientWidth || 1;
+    const bh = box.clientHeight || stage.clientHeight || 1;
+    const nw = img.naturalWidth || bw;
+    const nh = img.naturalHeight || bh;
+    const ratio = nw / nh;
+    let dw = bw;
+    let dh = bw / ratio;
+    if (dh > bh) {
+      dh = bh;
+      dw = bh * ratio;
+    }
+    const left = (bw - dw) / 2;
+    const top = (bh - dh) / 2;
+
+    let layer = box.querySelector('.livetext-layer');
+    if (!layer) {
+      layer = document.createElement('div');
+      layer.className = 'livetext-layer';
+      box.appendChild(layer);
+    }
+    layer.classList.toggle('readable', liveTextReadable);
+    layer.style.left = `${left}px`;
+    layer.style.top = `${top}px`;
+    layer.style.width = `${dw}px`;
+    layer.style.height = `${dh}px`;
+    renderLiveTextOverlay(layer, cached.lines, dw, dh);
+  };
+
+  const renderLiveTextHud = ({ scanning = false, stageText = '', count = 0, fullText = '' } = {}) => {
+    removeLiveTextHud();
+    const hud = document.createElement('div');
+    hud.className = 'livetext-hud';
+    if (scanning) {
+      hud.innerHTML = `
+        <span class="spinner small"></span>
+        <span class="livetext-hud-msg">${escapeHtml(stageText || L('Đang quét chữ trên ảnh…', 'Scanning text on image…'))}</span>
+        <button type="button" class="livetext-hud-btn danger" data-lt="cancel">${escapeHtml(L('Hủy', 'Cancel'))}</button>
+      `;
+    } else {
+      hud.innerHTML = `
+        <span class="livetext-hud-msg">${escapeHtml(count > 0
+          ? L(`Chọn chữ trực tiếp (${count} dòng)`, `Select text directly (${count} lines)`)
+          : L('Không tìm thấy chữ rõ nét', 'No clear text found'))}</span>
+        <div class="livetext-hud-actions">
+          ${fullText ? `<button type="button" class="livetext-hud-btn primary" data-lt="copy">${Icons.copy(12)} ${escapeHtml(L('Chép hết', 'Copy all'))}</button>` : ''}
+          ${count > 0 ? `<button type="button" class="livetext-hud-btn ${liveTextReadable ? 'active' : ''}" data-lt="readable">${escapeHtml(liveTextReadable ? L('Trong suốt', 'Transparent') : L('Hiện chữ rõ', 'Readable'))}</button>` : ''}
+          <button type="button" class="livetext-hud-btn" data-lt="sheet">${escapeHtml(L('Chi tiết', 'Details'))}</button>
+          <button type="button" class="livetext-hud-btn" data-lt="close" aria-label="${escapeHtml(t('close'))}">✕</button>
+        </div>
+      `;
+    }
+    stage.appendChild(hud);
+    liveTextHud = hud;
+
+    hud.querySelector('[data-lt="cancel"]')?.addEventListener('click', () => disableLiveText());
+    hud.querySelector('[data-lt="close"]')?.addEventListener('click', () => disableLiveText());
+    hud.querySelector('[data-lt="readable"]')?.addEventListener('click', () => {
+      liveTextReadable = !liveTextReadable;
+      syncImageLiveTextRect();
+      renderLiveTextHud({ scanning: false, count, fullText });
+    });
+    hud.querySelector('[data-lt="copy"]')?.addEventListener('click', async () => {
+      if (!fullText) return;
+      try {
+        await navigator.clipboard.writeText(fullText);
+        showToast(L('Đã sao chép toàn bộ chữ OCR', 'Copied all OCR text'), 'success');
+      } catch {
+        showToast(L('Không thể tự sao chép, hãy chọn trực tiếp trên ảnh', 'Could not copy automatically'), 'error');
+      }
+    });
+    hud.querySelector('[data-lt="sheet"]')?.addEventListener('click', () => {
+      const it = ctx.getItem(imageIds[idx]);
+      if (it) openOcrSheet(it, { onIndexed: () => ctx.refresh() });
+    });
+  };
+
+  const disableLiveText = () => {
+    liveTextAbort?.abort();
+    liveTextAbort = null;
+    liveTextActive = false;
+    setOcrBtnActive(false);
+    removeSlideOverlay(prevSlide);
+    removeSlideOverlay(currSlide);
+    removeSlideOverlay(nextSlide);
+    removeLiveTextHud();
+  };
+
+  const toggleImageLiveText = async () => {
+    if (liveTextActive) {
+      disableLiveText();
+      return;
+    }
+    const it = ctx.getItem(imageIds[idx]);
+    if (!it) return;
+
+    liveTextActive = true;
+    setOcrBtnActive(true);
+    root?.classList.remove('chrome-hidden');
+
+    const cacheKey = `${it.id}:${it.updatedAt}`;
+    if (liveTextCache.has(cacheKey)) {
+      const cached = liveTextCache.get(cacheKey);
+      syncImageLiveTextRect();
+      renderLiveTextHud({ scanning: false, count: cached.lines.length, fullText: cached.text });
+      return;
+    }
+
+    liveTextAbort = new AbortController();
+    renderLiveTextHud({ scanning: true, stageText: L('Đang chuẩn bị quét chữ…', 'Preparing OCR…') });
+
+    try {
+      const imgBlob = await Storage.getBlob(it);
+      if (!imgBlob || my !== session || !liveTextActive) return;
+      const res = await runOcrLayoutOnImage(imgBlob, {
+        lang: 'vie+eng',
+        signal: liveTextAbort.signal,
+        onProgress: ({ stage: stText }) => {
+          const msgEl = liveTextHud?.querySelector('.livetext-hud-msg');
+          if (msgEl && stText) msgEl.textContent = stText;
+        },
+      });
+      if (my !== session || !liveTextActive || imageIds[idx] !== it.id) return;
+
+      if (liveTextCache.size >= 6) {
+        const oldest = liveTextCache.keys().next().value;
+        liveTextCache.delete(oldest);
+      }
+      liveTextCache.set(cacheKey, { text: res.text, lines: res.lines });
+      syncImageLiveTextRect();
+      renderLiveTextHud({ scanning: false, count: res.lines.length, fullText: res.text });
+
+      // Automatically push to Deep Search index in background
+      if (res.text) {
+        SearchEngine.addOcrTextToIndex(it, res.text).catch(() => {});
+      }
+    } catch (err) {
+      if (err?.name !== 'AbortError' && my === session) {
+        showToast(err?.message || L('Không thể nhận dạng chữ trên ảnh', 'Could not recognize text on image'), 'error');
+        disableLiveText();
+      }
+    } finally {
+      liveTextAbort = null;
+    }
+  };
+
+  current.toggleLiveText = toggleImageLiveText;
+
   const rel = (x, y) => {
     const r = stage.getBoundingClientRect();
     return { x: x - r.left - r.width / 2, y: y - r.top - r.height / 2 };
@@ -795,6 +977,7 @@ function renderImage(body, initialBlob, my) {
     s = 1;
     tx = 0;
     ty = 0;
+    if (liveTextActive) disableLiveText();
     updateNavChrome();
     // Ensure the newly centered slide is guaranteed full-res, then preload neighbors
     loadFullIntoSlide(currSlide, imageIds[idx], () => scheduleNeighbors());
@@ -867,7 +1050,8 @@ function renderImage(body, initialBlob, my) {
   };
 
   const onDown = (e) => {
-    if (e.target.closest('button, .player-error')) return;
+    if (e.target.closest('button, .player-error, .livetext-hud')) return;
+    if (liveTextActive && e.target.closest('.livetext-layer')) return;
     if (isInEdgeZone(e.clientX)) return;
 
     // Allow rapid consecutive flicks by immediately finishing any in-flight snap
@@ -1037,6 +1221,7 @@ function renderImage(body, initialBlob, my) {
     positionSlides();
     clampZoom();
     applyZoom(false);
+    syncImageLiveTextRect();
   };
 
   stage.addEventListener('pointerdown', onDown);
@@ -1047,6 +1232,8 @@ function renderImage(body, initialBlob, my) {
   window.addEventListener('resize', onResize);
 
   current.cleanups.push(() => {
+    disableLiveText();
+    liveTextCache.clear();
     clearTimeout(tapTimer);
     if (pendingCommit) {
       clearTimeout(pendingCommit.timer);
@@ -1279,23 +1466,228 @@ function renderPdf(body, blob, my) {
     <div class="office-toolbar">
       <span class="office-badge">PDF</span>
       <div class="epub-nav-group">
-        <button type="button" class="mini-btn" id="vw-pdf-ocr">${Icons.scanText(13)} OCR</button>
+        <button type="button" class="mini-btn" id="vw-pdf-livetext">${Icons.scanText(13)} ${escapeHtml(L('Chọn chữ', 'Live Text'))}</button>
+        <button type="button" class="mini-btn" id="vw-pdf-ocr">${escapeHtml(L('OCR nhiều trang', 'Batch OCR'))}</button>
         <button type="button" class="mini-btn" id="vw-pdf-edit">${Icons.edit(13)} ${escapeHtml(L('Xoay / Tách / Xóa', 'Rotate / Split'))}</button>
+      </div>
+    </div>
+    <div class="pdf-livetext-bar" id="vw-pdf-lt-bar" hidden>
+      <span class="pdf-lt-status" id="vw-pdf-lt-status">${escapeHtml(L('Chạm "Quét chữ" trên trang bất kỳ để chọn & sao chép', 'Tap "Scan text" on any page to select & copy'))}</span>
+      <div class="pdf-lt-actions">
+        <button type="button" class="mini-btn" id="vw-pdf-lt-readable">${escapeHtml(L('Hiện chữ rõ', 'Readable'))}</button>
+        <button type="button" class="mini-btn" id="vw-pdf-lt-close">✕</button>
       </div>
     </div>
     <div class="pdf-pages" id="vw-pdf">${loadingHtml(L('Đang kết xuất trang PDF…', 'Rendering PDF pages…'))}</div>
   `;
+
+  const host = body.querySelector('#vw-pdf');
+  const ltBtn = body.querySelector('#vw-pdf-livetext');
+  const ltBar = body.querySelector('#vw-pdf-lt-bar');
+  const ltStatus = body.querySelector('#vw-pdf-lt-status');
+  const ltReadableBtn = body.querySelector('#vw-pdf-lt-readable');
+
+  let pdfLiveTextOn = false;
+  let pdfReadable = false;
+  let pdfTotalPages = 0;
+  let activeScanAbort = null;
+  const pageLayoutCache = new Map(); // pageNum -> { text, lines, source }
+
+  const findMostVisiblePageNum = () => {
+    const pageEls = host.querySelectorAll('.pdf-page');
+    if (!pageEls.length) return 1;
+    const midY = window.innerHeight * 0.48;
+    let bestPage = 1;
+    let bestDist = Infinity;
+    pageEls.forEach((el) => {
+      const r = el.getBoundingClientRect();
+      const center = (r.top + r.bottom) / 2;
+      const dist = Math.abs(center - midY);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestPage = Number(el.dataset.page) || 1;
+      }
+    });
+    return bestPage;
+  };
+
+  const applyOverlayToPageEl = (pageEl, layout) => {
+    if (!pageEl || !layout) return;
+    let layer = pageEl.querySelector('.livetext-layer');
+    if (!layer) {
+      layer = document.createElement('div');
+      layer.className = 'livetext-layer pdf-livetext-layer';
+      pageEl.appendChild(layer);
+    }
+    layer.classList.toggle('readable', pdfReadable);
+    const w = pageEl.clientWidth || 360;
+    const h = pageEl.clientHeight || 480;
+    renderLiveTextOverlay(layer, layout.lines, w, h);
+  };
+
+  const syncAllPdfOverlays = () => {
+    if (!pdfLiveTextOn) return;
+    host.querySelectorAll('.pdf-page').forEach((pageEl) => {
+      const p = Number(pageEl.dataset.page);
+      const cached = pageLayoutCache.get(p);
+      if (cached) applyOverlayToPageEl(pageEl, cached);
+    });
+  };
+
+  const updatePagePill = (pageEl, stateKind, textForCopy = '') => {
+    let pill = pageEl.querySelector('.pdf-page-lt-btn');
+    if (!pdfLiveTextOn) {
+      pill?.remove();
+      return;
+    }
+    if (!pill) {
+      pill = document.createElement('button');
+      pill.type = 'button';
+      pill.className = 'pdf-page-lt-btn';
+      pageEl.appendChild(pill);
+    }
+    const p = Number(pageEl.dataset.page) || 1;
+    if (stateKind === 'scanning') {
+      pill.disabled = true;
+      pill.classList.remove('done');
+      pill.textContent = L('Đang quét…', 'Scanning…');
+    } else if (stateKind === 'done') {
+      pill.disabled = false;
+      pill.classList.add('done');
+      pill.textContent = textForCopy ? L('Chép trang', 'Copy page') : L('Không có chữ', 'No text');
+      pill.onclick = async (ev) => {
+        ev.stopPropagation();
+        if (!textForCopy) return;
+        try {
+          await navigator.clipboard.writeText(textForCopy);
+          showToast(L(`Đã sao chép văn bản trang ${p}`, `Copied text from page ${p}`), 'success');
+        } catch {
+          showToast(L('Hãy bôi đen trực tiếp trên trang để sao chép', 'Select text directly on the page to copy'), 'error');
+        }
+      };
+    } else {
+      pill.disabled = false;
+      pill.classList.remove('done');
+      pill.textContent = L('Quét chữ', 'Scan text');
+      pill.onclick = (ev) => {
+        ev.stopPropagation();
+        scanPdfPageForOverlay(p);
+      };
+    }
+  };
+
+  const refreshPagePills = () => {
+    host.querySelectorAll('.pdf-page').forEach((pageEl) => {
+      const p = Number(pageEl.dataset.page) || 1;
+      const cached = pageLayoutCache.get(p);
+      if (!pdfLiveTextOn) {
+        pageEl.querySelector('.pdf-page-lt-btn')?.remove();
+        pageEl.querySelector('.livetext-layer')?.remove();
+      } else if (cached) {
+        applyOverlayToPageEl(pageEl, cached);
+        updatePagePill(pageEl, 'done', cached.text);
+      } else {
+        updatePagePill(pageEl, 'idle');
+      }
+    });
+  };
+
+  const scanPdfPageForOverlay = async (pageNum) => {
+    const pageEl = host.querySelector(`.pdf-page[data-page="${pageNum}"]`);
+    if (!pageEl || my !== session || !pdfLiveTextOn) return;
+
+    if (pageLayoutCache.has(pageNum)) {
+      const cached = pageLayoutCache.get(pageNum);
+      applyOverlayToPageEl(pageEl, cached);
+      updatePagePill(pageEl, 'done', cached.text);
+      return;
+    }
+
+    activeScanAbort?.abort();
+    activeScanAbort = new AbortController();
+    updatePagePill(pageEl, 'scanning');
+    ltStatus.textContent = L(`Đang nhận dạng chữ trên trang ${pageNum}…`, `Recognizing text on page ${pageNum}…`);
+
+    try {
+      const res = await runOcrLayoutOnPdfPage(blob, pageNum, {
+        lang: 'vie+eng',
+        signal: activeScanAbort.signal,
+        onProgress: ({ stage }) => {
+          if (my === session && pdfLiveTextOn && stage) ltStatus.textContent = stage;
+        },
+      });
+      if (my !== session || !pdfLiveTextOn) return;
+
+      pageLayoutCache.set(pageNum, res);
+      applyOverlayToPageEl(pageEl, res);
+      updatePagePill(pageEl, 'done', res.text);
+
+      const srcLabel = res.source === 'native'
+        ? L('văn bản gốc', 'native text')
+        : 'OCR';
+      ltStatus.textContent = res.lines.length > 0
+        ? L(`Trang ${pageNum}: ${res.lines.length} dòng (${srcLabel}) — bôi đen trực tiếp để sao chép`, `Page ${pageNum}: ${res.lines.length} lines (${srcLabel}) — drag to select & copy`)
+        : L(`Trang ${pageNum}: không phát hiện văn bản rõ nét`, `Page ${pageNum}: no clear text detected`);
+
+      if (res.source === 'ocr' && res.text && current?.item) {
+        SearchEngine.addPdfOcrPagesToIndex(current.item, [{ page: pageNum, text: res.text }]).catch(() => {});
+      }
+    } catch (err) {
+      if (err?.name !== 'AbortError' && my === session) {
+        updatePagePill(pageEl, 'idle');
+        ltStatus.textContent = L('Quét chữ thất bại, hãy thử lại', 'Text scan failed, please try again');
+        showToast(err?.message || L('Không thể quét chữ trang PDF', 'Could not scan PDF page'), 'error');
+      }
+    } finally {
+      activeScanAbort = null;
+    }
+  };
+
+  const setPdfLiveTextMode = (on) => {
+    pdfLiveTextOn = Boolean(on);
+    if (!pdfLiveTextOn) {
+      activeScanAbort?.abort();
+      activeScanAbort = null;
+    }
+    ltBtn?.classList.toggle('active', pdfLiveTextOn);
+    host.classList.toggle('livetext-mode', pdfLiveTextOn);
+    if (ltBar) ltBar.hidden = !pdfLiveTextOn;
+    refreshPagePills();
+    if (pdfLiveTextOn && pdfTotalPages > 0) {
+      const targetPage = findMostVisiblePageNum();
+      scanPdfPageForOverlay(targetPage);
+    }
+  };
+
+  ltBtn?.addEventListener('click', () => setPdfLiveTextMode(!pdfLiveTextOn));
+  body.querySelector('#vw-pdf-lt-close')?.addEventListener('click', () => setPdfLiveTextMode(false));
+  ltReadableBtn?.addEventListener('click', () => {
+    pdfReadable = !pdfReadable;
+    ltReadableBtn.classList.toggle('active', pdfReadable);
+    ltReadableBtn.textContent = pdfReadable ? L('Trong suốt', 'Transparent') : L('Hiện chữ rõ', 'Readable');
+    syncAllPdfOverlays();
+  });
+
+  const onPdfResize = () => syncAllPdfOverlays();
+  window.addEventListener('resize', onPdfResize);
+  current.cleanups.push(() => {
+    activeScanAbort?.abort();
+    activeScanAbort = null;
+    pageLayoutCache.clear();
+    window.removeEventListener('resize', onPdfResize);
+  });
+
   body.querySelector('#vw-pdf-ocr')?.addEventListener('click', () => {
     if (current) openOcrSheet(current.item, { onIndexed: () => ctx.refresh() });
   });
   body.querySelector('#vw-pdf-edit')?.addEventListener('click', () => {
     if (current) openPdfPageEditorSheet({ item: current.item, onDone: () => ctx.refresh() });
   });
-  const host = body.querySelector('#vw-pdf');
   Thumbnails.mountPdfViewer(blob, host, {
     scrollRoot: root,
     onPageCount: (n) => {
       if (my !== session) return;
+      pdfTotalPages = n;
       current.extraSub = L(`${n} trang`, `${n} ${n === 1 ? 'page' : 'pages'}`);
       updateChrome();
     },
@@ -1304,6 +1696,7 @@ function renderPdf(body, blob, my) {
       cleanup();
       return;
     }
+    if (pdfLiveTextOn) refreshPagePills();
     current.cleanups.push(cleanup);
   }).catch(() => {
     if (my !== session) return;

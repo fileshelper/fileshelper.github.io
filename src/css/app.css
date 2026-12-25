@@ -3290,6 +3290,7 @@ html.app-locked #viewer-root,
 html.app-locked .sheet-backdrop,
 html.app-locked .selection-bar,
 html.app-locked .import-panel,
+html.app-locked .bg-index-panel,
 html.app-locked .toast-container,
 html.app-locked .update-banner,
 html.privacy-shield-on .app-shell,
@@ -3297,6 +3298,7 @@ html.privacy-shield-on #viewer-root,
 html.privacy-shield-on .sheet-backdrop,
 html.privacy-shield-on .selection-bar,
 html.privacy-shield-on .import-panel,
+html.privacy-shield-on .bg-index-panel,
 html.privacy-shield-on .toast-container,
 html.privacy-shield-on .update-banner {
   visibility: hidden !important;
@@ -5123,4 +5125,206 @@ html {
   :root:not([data-theme="light"]) .deep-loc-pill {
     color: #38BDF8;
   }
+}
+
+/* ==========================================================================
+   Background Index Floating Pill & Viewer Live Text OCR Overlays (v2.2.0)
+   ========================================================================== */
+
+.bg-index-panel {
+  z-index: 72;
+  cursor: pointer;
+}
+
+html.viewer-open .bg-index-panel {
+  display: none;
+}
+
+.vbar-btn.active,
+.mini-btn.active {
+  background: var(--accent) !important;
+  color: #FFFFFF !important;
+  border-color: var(--accent) !important;
+}
+
+/* Selectable Live Text layer aligned 1:1 over Image or PDF page */
+.livetext-layer {
+  position: absolute;
+  z-index: 3;
+  overflow: hidden;
+  pointer-events: none;
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
+.livetext-layer.pdf-livetext-layer {
+  inset: 0;
+}
+
+.livetext-line {
+  position: absolute;
+  display: block;
+  box-sizing: border-box;
+  pointer-events: auto;
+  cursor: text;
+  color: transparent;
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  border-radius: 3px;
+  white-space: pre;
+  overflow: hidden;
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.livetext-line::selection {
+  background: rgba(0, 122, 255, 0.42);
+  color: transparent;
+}
+
+.livetext-layer.readable .livetext-line {
+  color: #FFFFFF;
+  background: rgba(15, 23, 42, 0.82);
+  border-color: rgba(56, 189, 248, 0.72);
+  padding: 0 2px;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+}
+
+.livetext-layer.readable .livetext-line::selection {
+  background: rgba(56, 189, 248, 0.65);
+  color: #FFFFFF;
+}
+
+/* Image Viewer floating Live Text HUD */
+.livetext-hud {
+  position: absolute;
+  left: max(12px, var(--safe-left));
+  right: max(12px, var(--safe-right));
+  bottom: calc(var(--safe-bottom) + 16px);
+  z-index: 8;
+  max-width: 560px;
+  margin: 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 14px;
+  background: rgba(15, 23, 42, 0.88);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #FFFFFF;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+}
+
+.livetext-hud-msg {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.94);
+  flex: 1;
+  min-width: 120px;
+}
+
+.livetext-hud-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.livetext-hud-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.14);
+  color: #FFFFFF;
+  white-space: nowrap;
+}
+
+.livetext-hud-btn.primary {
+  background: var(--accent, #007AFF);
+  color: #FFFFFF;
+}
+
+.livetext-hud-btn.active {
+  background: #0EA5E9;
+  color: #FFFFFF;
+}
+
+.livetext-hud-btn.danger {
+  background: rgba(239, 68, 68, 0.86);
+  color: #FFFFFF;
+}
+
+/* PDF Viewer Live Text sticky status bar & per-page Scan/Copy pill */
+.pdf-livetext-bar {
+  position: sticky;
+  top: calc(var(--header-height) + var(--safe-top) + 42px);
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px max(12px, var(--safe-right)) 7px max(12px, var(--safe-left));
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--border-subtle);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+
+.pdf-livetext-bar[hidden] {
+  display: none;
+}
+
+.pdf-lt-status {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pdf-lt-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pdf-page-lt-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 5;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  font-weight: 700;
+  background: rgba(15, 23, 42, 0.8);
+  color: #FFFFFF;
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+}
+
+.pdf-page-lt-btn.done {
+  background: var(--accent, #007AFF);
+}
+
+.pdf-page-lt-btn:disabled {
+  opacity: 0.7;
 }

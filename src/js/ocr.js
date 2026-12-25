@@ -59,7 +59,7 @@ export function parsePageRange(input, totalPages, maxPages = MAX_PDF_OCR_PAGES) 
   return Array.from(set).sort((a, b) => a - b);
 }
 
-async function preprocessImageForOcr(blob) {
+async function preprocessImageForOcrWithSize(blob) {
   let bitmap = null;
   let url = null;
   let canvas = null;
@@ -98,9 +98,10 @@ async function preprocessImageForOcr(blob) {
     if ('filter' in ctx) ctx.filter = 'grayscale(100%) contrast(120%)';
     ctx.drawImage(src, 0, 0, tw, th);
 
-    return await new Promise((resolve, reject) => {
+    const outBlob = await new Promise((resolve, reject) => {
       canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('OCR preprocess failed'))), 'image/jpeg', 0.9);
     });
+    return { blob: outBlob, width: tw, height: th };
   } finally {
     try { bitmap?.close(); } catch {}
     if (url) URL.revokeObjectURL(url);
@@ -111,7 +112,12 @@ async function preprocessImageForOcr(blob) {
   }
 }
 
-async function renderPdfPageToOcrBlob(page) {
+async function preprocessImageForOcr(blob) {
+  const res = await preprocessImageForOcrWithSize(blob);
+  return res.blob;
+}
+
+async function renderPdfPageToOcrBlobWithSize(page) {
   let canvas = null;
   try {
     const vp0 = page.getViewport({ scale: 1 });
@@ -119,24 +125,32 @@ async function renderPdfPageToOcrBlob(page) {
     const scale = Math.min(2.2, MAX_OCR_EDGE / longest);
     const vp = page.getViewport({ scale });
 
+    const tw = Math.max(1, Math.round(vp.width));
+    const th = Math.max(1, Math.round(vp.height));
     canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(vp.width));
-    canvas.height = Math.max(1, Math.round(vp.height));
+    canvas.width = tw;
+    canvas.height = th;
     const ctx = canvas.getContext('2d');
     ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillRect(0, 0, tw, th);
     if ('filter' in ctx) ctx.filter = 'grayscale(100%) contrast(118%)';
     await page.render({ canvasContext: ctx, viewport: vp }).promise;
 
-    return await new Promise((resolve, reject) => {
+    const outBlob = await new Promise((resolve, reject) => {
       canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PDF page render failed'))), 'image/jpeg', 0.9);
     });
+    return { blob: outBlob, width: tw, height: th };
   } finally {
     if (canvas) {
       canvas.width = 0;
       canvas.height = 0;
     }
   }
+}
+
+async function renderPdfPageToOcrBlob(page) {
+  const res = await renderPdfPageToOcrBlobWithSize(page);
+  return res.blob;
 }
 
 async function pageHasEmbeddedImages(page, pdfjs) {
@@ -506,6 +520,275 @@ export function createBatchOcrSession({ lang = 'vie+eng', signal = null } = {}) 
   }
 
   return { ocrImageBlob, ocrPdfBlobSmart, dispose };
+}
+
+// ==========================================================================
+// 2c. Live Text Layout OCR (Percentage Bounding Boxes for Image & PDF Viewer)
+// ==========================================================================
+
+function clampPct(v, min = 0, max = 100) {
+  return Math.max(min, Math.min(max, v));
+}
+
+export function extractOcrLines(data, imgWidth, imgHeight) {
+  const w = Math.max(1, Number(imgWidth) || 1);
+  const h = Math.max(1, Number(imgHeight) || 1);
+  const lines = [];
+
+  for (const block of data?.blocks || []) {
+    for (const para of block?.paragraphs || []) {
+      for (const line of para?.lines || []) {
+        const text = String(line?.text || '').replace(/\s+/g, ' ').trim();
+        const b = line?.bbox;
+        if (!text || !b) continue;
+        const x0 = Number(b.x0);
+        const y0 = Number(b.y0);
+        const x1 = Number(b.x1);
+        const y1 = Number(b.y1);
+        if (!Number.isFinite(x0) || !Number.isFinite(y0) || x1 <= x0 || y1 <= y0) continue;
+        const x = clampPct((x0 / w) * 100, 0, 99.5);
+        const y = clampPct((y0 / h) * 100, 0, 99.5);
+        const pw = clampPct(((x1 - x0) / w) * 100, 0.5, 100 - x);
+        const ph = clampPct(((y1 - y0) / h) * 100, 0.5, 100 - y);
+        if (pw < 0.4 || ph < 0.4) continue;
+        lines.push({
+          text,
+          x: Number(x.toFixed(3)),
+          y: Number(y.toFixed(3)),
+          w: Number(pw.toFixed(3)),
+          h: Number(ph.toFixed(3)),
+          confidence: Math.round(line.confidence || 0),
+        });
+      }
+    }
+  }
+
+  lines.sort((a, b) => (Math.abs(a.y - b.y) > 0.8 ? a.y - b.y : a.x - b.x));
+  return lines;
+}
+
+function extractNativePdfLines(textContent, viewport, pdfjs) {
+  const vw = Math.max(1, viewport.width || 1);
+  const vh = Math.max(1, viewport.height || 1);
+  const rawRuns = [];
+
+  for (const it of textContent?.items || []) {
+    const str = String(it?.str || '').replace(/\s+/g, ' ').trim();
+    if (!str || !Array.isArray(it.transform) || it.transform.length < 6) continue;
+    const tx = pdfjs.Util.transform(viewport.transform, it.transform);
+    const fontH = Math.hypot(tx[2], tx[3]) || ((it.height || 12) * viewport.scale) || 12;
+    const widthPx = Math.max(6, (it.width || str.length * fontH * 0.45) * viewport.scale);
+    const leftPx = tx[4];
+    const topPx = tx[5] - fontH * 0.86;
+    const heightPx = Math.max(8, fontH * 1.15);
+
+    const x = clampPct((leftPx / vw) * 100, 0, 99.5);
+    const y = clampPct((topPx / vh) * 100, 0, 99.5);
+    const w = clampPct((widthPx / vw) * 100, 0.5, 100 - x);
+    const h = clampPct((heightPx / vh) * 100, 0.5, 100 - y);
+    rawRuns.push({ text: str, x, y, w, h });
+  }
+
+  rawRuns.sort((a, b) => (Math.abs(a.y - b.y) > 0.7 ? a.y - b.y : a.x - b.x));
+
+  // Merge adjacent runs on the same visual line for cleaner drag selection
+  const merged = [];
+  for (const run of rawRuns) {
+    const prev = merged[merged.length - 1];
+    if (
+      prev &&
+      Math.abs(run.y - prev.y) <= Math.max(prev.h, run.h) * 0.55 &&
+      run.x - (prev.x + prev.w) >= -1.2 &&
+      run.x - (prev.x + prev.w) <= 3.5
+    ) {
+      const right = Math.max(prev.x + prev.w, run.x + run.w);
+      const top = Math.min(prev.y, run.y);
+      const bottom = Math.max(prev.y + prev.h, run.y + run.h);
+      prev.text = `${prev.text} ${run.text}`;
+      prev.w = clampPct(right - prev.x, 0.5, 100 - prev.x);
+      prev.y = top;
+      prev.h = clampPct(bottom - top, 0.5, 100 - top);
+    } else {
+      merged.push({ ...run, confidence: 100 });
+    }
+  }
+  return merged.map((l) => ({
+    ...l,
+    x: Number(l.x.toFixed(3)),
+    y: Number(l.y.toFixed(3)),
+    w: Number(l.w.toFixed(3)),
+    h: Number(l.h.toFixed(3)),
+  }));
+}
+
+/**
+ * Run OCR on an image and return normalized percentage bounding boxes for
+ * direct Live Text selection on top of the image viewer.
+ */
+export async function runOcrLayoutOnImage(blob, { lang = 'vie+eng', onProgress = null, signal = null } = {}) {
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  onProgress?.({ stage: L('Đang tối ưu ảnh…', 'Preparing image…'), pct: 10 });
+  const { blob: prepped, width, height } = await preprocessImageForOcrWithSize(blob);
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+  onProgress?.({ stage: L('Đang nạp OCR…', 'Loading OCR…'), pct: 18 });
+  const { createWorker } = await import('tesseract.js');
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+  let worker = null;
+  const onAbort = () => {
+    try { worker?.terminate(); } catch {}
+    worker = null;
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  Thumbnails.setThumbQueuePaused(true);
+  try {
+    worker = await createWorker(lang, 1, {
+      logger: createTesseractLogger(onProgress, signal),
+    });
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+    const { data } = await worker.recognize(prepped, {}, { text: true, blocks: true });
+    const lines = extractOcrLines(data, width, height);
+    const text = String(data?.text || lines.map((l) => l.text).join('\n'))
+      .replace(/\r\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+
+    return {
+      text,
+      lines,
+      width,
+      height,
+      confidence: Math.round(data?.confidence || 0),
+      source: 'ocr',
+    };
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    Thumbnails.setThumbQueuePaused(false);
+    try { await worker?.terminate(); } catch {}
+    worker = null;
+  }
+}
+
+/**
+ * Extract selectable Live Text bounding boxes for a single PDF page.
+ * - Pure digital text pages without embedded images return instant native boxes (<50ms).
+ * - Scanned pages or pages with embedded images run Tesseract OCR with bounding boxes.
+ */
+export async function runOcrLayoutOnPdfPage(pdfBlob, pageNum, {
+  lang = 'vie+eng',
+  forceOcr = false,
+  onProgress = null,
+  signal = null,
+} = {}) {
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  onProgress?.({ stage: L(`Đang mở trang ${pageNum}…`, `Opening page ${pageNum}…`), pct: 8 });
+
+  const pdfjs = await import('pdfjs-dist');
+  pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+  let pdfDoc = null;
+  let worker = null;
+  const onAbort = () => {
+    try { worker?.terminate(); } catch {}
+    worker = null;
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  Thumbnails.setThumbQueuePaused(true);
+
+  try {
+    const ab = await pdfBlob.arrayBuffer();
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    pdfDoc = await pdfjs.getDocument({ data: new Uint8Array(ab), isEvalSupported: false }).promise;
+    const p = Math.max(1, Math.min(pdfDoc.numPages || 1, Number(pageNum) || 1));
+    const page = await pdfDoc.getPage(p);
+
+    try {
+      const vp = page.getViewport({ scale: 1 });
+      const textContent = await page.getTextContent();
+      const nativeText = textContent.items.map((it) => it.str || '').join(' ').replace(/\s+/g, ' ').trim();
+      const isScan = nativeText.length < 40;
+      const hasImages = forceOcr || isScan ? true : await pageHasEmbeddedImages(page, pdfjs);
+
+      if (!forceOcr && !isScan && !hasImages) {
+        const lines = extractNativePdfLines(textContent, vp, pdfjs);
+        return {
+          page: p,
+          text: nativeText,
+          lines,
+          confidence: 100,
+          source: 'native',
+        };
+      }
+
+      onProgress?.({ stage: L(`Đang OCR trang ${p}…`, `OCR page ${p}…`), pct: 18 });
+      const { blob: pageBlob, width, height } = await renderPdfPageToOcrBlobWithSize(page);
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+      const { createWorker } = await import('tesseract.js');
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      worker = await createWorker(lang, 1, {
+        logger: createTesseractLogger(onProgress, signal, L(`Trang ${p}: `, `Page ${p}: `)),
+      });
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+      const { data } = await worker.recognize(pageBlob, {}, { text: true, blocks: true });
+      const lines = extractOcrLines(data, width, height);
+      const ocrText = String(data?.text || lines.map((l) => l.text).join('\n'))
+        .replace(/\r\n/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+
+      return {
+        page: p,
+        text: ocrText || nativeText,
+        lines,
+        confidence: Math.round(data?.confidence || 0),
+        source: 'ocr',
+      };
+    } finally {
+      try { page.cleanup(); } catch {}
+    }
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    Thumbnails.setThumbQueuePaused(false);
+    try { await worker?.terminate(); } catch {}
+    try { await pdfDoc?.destroy(); } catch {}
+    worker = null;
+    pdfDoc = null;
+  }
+}
+
+/**
+ * Populate a `.livetext-layer` container with selectable text boxes matched
+ * to the rendered width/height of the underlying image or PDF page.
+ */
+export function renderLiveTextOverlay(overlayEl, lines = [], boxWidth = 360, boxHeight = 480) {
+  if (!overlayEl) return;
+  overlayEl.innerHTML = '';
+  const frag = document.createDocumentFragment();
+  const hRef = Math.max(100, Number(boxHeight) || 480);
+
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (!l || !l.text) continue;
+    const span = document.createElement('span');
+    span.className = 'livetext-line';
+    span.style.left = `${l.x}%`;
+    span.style.top = `${l.y}%`;
+    span.style.width = `${l.w}%`;
+    span.style.height = `${l.h}%`;
+    const fontPx = Math.max(9, Math.min(72, (l.h / 100) * hRef * 0.8));
+    span.style.fontSize = `${fontPx.toFixed(1)}px`;
+    span.style.lineHeight = `${Math.max(10, (l.h / 100) * hRef).toFixed(1)}px`;
+    span.textContent = l.text;
+    frag.appendChild(span);
+    if (i < lines.length - 1) frag.appendChild(document.createTextNode('\n'));
+  }
+
+  overlayEl.appendChild(frag);
 }
 
 // ==========================================================================
